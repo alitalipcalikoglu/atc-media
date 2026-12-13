@@ -11,7 +11,11 @@ export class TypeSniffer {
     'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif',
     'image/svg+xml': 'svg', 'application/pdf': 'pdf', 'text/csv': 'csv', 'application/x-ndjson': 'ndjson',
     'application/vnd.sqlite3': 'sqlite', 'application/gzip': 'gz', 'application/vnd.atc-backup': 'atcbk',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
   };
+
+  /** First ZIP entry names of an OOXML package (ECMA-376 part 2); a plain ZIP archive stays unrecognised. */
+  static OOXML_FIRST_ENTRIES = ['[Content_Types].xml', '_rels/.rels', 'docProps/', 'xl/'];
 
   /** Text data types: bytes cannot tell them apart, so the declared file extension picks one. */
   static TEXT_TYPES = { csv: 'text/csv', ndjson: 'application/x-ndjson' };
@@ -33,6 +37,7 @@ export class TypeSniffer {
     if (head.length >= 16 && head.subarray(0, 16).toString('latin1') === 'SQLite format 3\0') return 'application/vnd.sqlite3';
     if (head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b) return 'application/gzip';
     if (head.length >= 7 && head.subarray(0, 7).toString('latin1') === 'ATCBK1\n') return 'application/vnd.atc-backup';
+    if (TypeSniffer.isOoxmlPackage(head)) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     const text = head.toString('utf8').replace(/^﻿/, '').trimStart();
     if (/^<\?xml[\s\S]{0,200}?<svg[\s>]/i.test(text) || /^<svg[\s>]/i.test(text)) return 'image/svg+xml';
     return null;
@@ -55,6 +60,20 @@ export class TypeSniffer {
     try { new TextDecoder('utf-8', { fatal: true }).decode(head, { stream: head.length >= TypeSniffer.HEAD_BYTES }); } catch { return null; }
     if (mime === 'application/x-ndjson' && head.length && !/^\s*[[{]/.test(head.toString('utf8').replace(/^\uFEFF/, ''))) return null;
     return mime;
+  }
+
+  /**
+   * A ZIP whose first local file header names an OOXML package part. The package kind (workbook,
+   * document, presentation) sits inside compressed parts, out of the head's reach: packages are
+   * stored as the spreadsheet type, the only kind the platform produces (atc-export), and are always
+   * served as attachments. Any other ZIP is unrecognised and refused.
+   * @param {Buffer} head
+   */
+  static isOoxmlPackage(head) {
+    if (head.length < 30 || head.readUInt32LE(0) !== 0x04034b50) return false; // "PK\x03\x04" local file header
+    const nameLength = head.readUInt16LE(26);
+    const name = head.subarray(30, Math.min(30 + nameLength, head.length)).toString('latin1');
+    return TypeSniffer.OOXML_FIRST_ENTRIES.some((e) => (e.endsWith('/') ? name.startsWith(e) : name === e));
   }
 
   /** @param {string} mime */

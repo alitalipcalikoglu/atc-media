@@ -23,6 +23,11 @@ test('TypeSniffer recognises supported formats by magic bytes', async () => {
   assert.equal(TypeSniffer.sniff(await testImage({ format: 'webp' })), 'image/webp');
   assert.equal(TypeSniffer.sniff(await testImage({ format: 'gif' })), 'image/gif');
   assert.equal(TypeSniffer.sniff(await testImage({ format: 'avif', width: 64, height: 64 })), 'image/avif');
+  const zipEntry = (/** @type {string} */ name) => { const h = Buffer.alloc(30 + name.length); h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(name.length, 26); h.write(name, 30, 'latin1'); return Buffer.concat([h, Buffer.alloc(64)]); };
+  assert.equal(TypeSniffer.sniff(zipEntry('[Content_Types].xml')), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  assert.equal(TypeSniffer.sniff(zipEntry('xl/workbook.xml')), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  assert.equal(TypeSniffer.sniff(zipEntry('photos/a.jpg')), null, 'a plain ZIP archive is not a spreadsheet');
+  assert.equal(TypeSniffer.extension('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'), 'xlsx');
   assert.equal(TypeSniffer.sniff(Buffer.from('%PDF-1.7\n%âãÏÓ')), 'application/pdf');
   assert.equal(TypeSniffer.sniff(Buffer.from('<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')), 'image/svg+xml');
   assert.equal(TypeSniffer.sniff(Buffer.from('  <svg viewBox="0 0 1 1"/>')), 'image/svg+xml');

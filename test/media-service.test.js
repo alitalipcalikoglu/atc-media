@@ -169,6 +169,26 @@ test('sqlite database files: recognised by header, only when allowed, stored wit
   }
 });
 
+test('XLSX packages: recognised by the first OOXML entry of the ZIP, only when allowed, served as attachments', async () => {
+  const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const name = '[Content_Types].xml';
+  const header = Buffer.alloc(30 + name.length); header.writeUInt32LE(0x04034b50, 0); header.writeUInt16LE(name.length, 26); header.write(name, 30, 'latin1');
+  const xlsx = Buffer.concat([header, Buffer.alloc(200)]);
+  const t = await testMediaService({ ALLOWED_TYPES: `image/png,${XLSX}` });
+  try {
+    const f = await t.service.upload(streamOf(xlsx), { apiKeyId: 'k', name: 'report.bin' });
+    assert.deepEqual([f.mime, f.name], [XLSX, 'report.xlsx']);
+  } finally {
+    t.cleanup();
+  }
+  const strict = await testMediaService({ ALLOWED_TYPES: 'image/png' });
+  try {
+    await rejectsWith(strict.service.upload(streamOf(xlsx), { apiKeyId: 'k', name: 'report.xlsx' }), 'UNSUPPORTED_TYPE');
+  } finally {
+    strict.cleanup();
+  }
+});
+
 test('archive and encrypted backup files: recognised by their leading bytes, only when allowed', async () => {
   const gz = Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08, 0x00]), Buffer.alloc(100)]);
   const enc = Buffer.concat([Buffer.from('ATCBK1\n', 'latin1'), Buffer.alloc(100)]);
