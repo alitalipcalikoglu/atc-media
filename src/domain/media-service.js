@@ -6,13 +6,14 @@ import { TypeSniffer } from '../storage/type-sniffer.js';
 import { MediaError } from './errors.js';
 import { FileName } from './file-name.js';
 import { Semaphore, SemaphoreQueueFullError, SemaphoreTimeoutError } from './semaphore.js';
+import { Tags } from './tags.js';
+import { TicketStore } from '../store/ticket-store.js';
 
 /** @typedef {import('../types.js').FileRecord} FileRecord */
 /** @typedef {import('../types.js').Visibility} Visibility */
 /** @typedef {import('../types.js').VariantSpec} VariantSpec */
 /** @typedef {import('../types.js').Logger} Logger */
 /** @typedef {import('../store/file-store.js').FileStore} FileStore */
-/** @typedef {import('../store/ticket-store.js').TicketStore} TicketStore */
 /** @typedef {import('../storage/storage.js').Storage} Storage */
 /** @typedef {import('../storage/storage.js').StorageKey} StorageKey */
 /** @typedef {import('./image-processor.js').ImageProcessor} ImageProcessor */
@@ -25,6 +26,7 @@ import { Semaphore, SemaphoreQueueFullError, SemaphoreTimeoutError } from './sem
  * @property {Visibility} [visibility]
  * @property {number} [maxBytes]          Tighter than the service limit (tickets).
  * @property {string[]} [allowedTypes]    Subset of the service list (tickets).
+ * @property {string[]} [tags]            Already normalised (`Tags.normalize`).
  */
 
 /**
@@ -47,6 +49,8 @@ import { Semaphore, SemaphoreQueueFullError, SemaphoreTimeoutError } from './sem
  * @property {number} trashMaxEntries Passed straight through to `Storage#reconcileTrash`.
  * @property {boolean} [scanFailOpen]   Accept uploads when the virus scanner cannot be reached (default: refuse).
  * @property {number} [quarantineDays]  Infected uploads are kept this long.
+ * @property {number} [maxChunkBytes]   Largest chunk of a chunked upload (default 8 MiB).
+ * @property {number} [uploadTtlMs]     How long a chunked upload session stays open (default one hour).
  */
 
 /**
@@ -66,6 +70,10 @@ export class MediaService {
    * second retry would only ever re-prove the same fact.
    */
   static SELF_HEAL_ATTEMPTS = 1;
+  /** A chunked session may not need more chunks than this (the status answer lists every received index). */
+  static MAX_CHUNKS = 10_000;
+  static DEFAULT_MAX_CHUNK_BYTES = 8 * 1024 * 1024;
+  static DEFAULT_UPLOAD_TTL_MS = 3_600_000;
 
   /**
    * @param {object} deps
@@ -206,6 +214,7 @@ export class MediaService {
         blob: { sha256, size, mime, width, height },
         name: FileName.sanitize(o.name, mime),
         visibility: o.visibility ?? 'private',
+        tags: o.tags ?? [],
       }, this.now());
       // Stage 8.2: `stored === true` means we just linked these bytes ourselves — commit() already
       // consumed tempKey, nothing to heal. `stored === false` (deduped: the object already existed)
@@ -235,30 +244,165 @@ export class MediaService {
   }
 
   /**
-   * Issue a ticket a browser can use to upload once, directly, without an API key.
-   * @param {{ apiKeyId: string, visibility?: Visibility, maxBytes?: number, allowedTypes?: string[], name?: string|null }} t
-   * @returns {{ token: string, uploadUrl: string, expiresAt: number, maxBytes: number, allowedTypes: string[] }}
+   * Issue a ticket a browser can use to upload once, directly, without an API key. With `totalBytes`
+   * the ticket is a chunked, resumable session (`PUT …/chunks/:index`, then `POST …/complete`): the
+   * size is fixed up front so the key's limit and quota are checked before a single byte arrives.
+   * @param {{ apiKeyId: string, visibility?: Visibility, maxBytes?: number, allowedTypes?: string[], name?: string|null, totalBytes?: number, chunkSize?: number, tags?: string[] }} t
+   * @returns {{ token: string, uploadUrl: string, expiresAt: number, maxBytes: number, allowedTypes: string[], chunked: { totalBytes: number, chunkSize: number, chunkCount: number }|null }}
    */
   createTicket(t) {
     const limit = this.limitFor(t.apiKeyId);
-    const maxBytes = t.maxBytes ?? limit;
+    const chunked = t.totalBytes !== undefined;
+    if (!chunked && t.chunkSize !== undefined) throw new MediaError('INVALID_ARGUMENT', 'chunkSize needs totalBytes');
+    const maxBytes = chunked ? /** @type {number} */ (t.totalBytes) : t.maxBytes ?? limit;
+    if (chunked && t.maxBytes !== undefined && t.maxBytes < maxBytes) throw new MediaError('INVALID_ARGUMENT', 'totalBytes is larger than maxBytes');
     if (maxBytes < 1 || maxBytes > limit) {
-      throw new MediaError('INVALID_ARGUMENT', `maxBytes must be 1..${limit}`);
+      throw new MediaError('INVALID_ARGUMENT', `${chunked ? 'totalBytes' : 'maxBytes'} must be 1..${limit}`);
     }
     const allowedTypes = t.allowedTypes ?? this.options.allowedTypes;
     const unknown = allowedTypes.filter((x) => !this.options.allowedTypes.includes(x));
     if (unknown.length) throw new MediaError('INVALID_ARGUMENT', `types not allowed by this service: ${unknown.join(', ')}`);
     // A key whose quota is used up gets no ticket: the browser would otherwise upload the whole file to a 507.
+    // A chunked session knows its size, so it is refused as soon as it would not fit.
     const quota = this.quotaFor(t.apiKeyId);
     if (quota !== null) {
       const used = this.files.usedBytes(t.apiKeyId);
-      if (used >= quota) throw new MediaError('QUOTA_EXCEEDED', `storage quota of ${quota} bytes is used up`, { quotaBytes: quota, usedBytes: used });
+      if (used >= quota || (chunked && used + maxBytes > quota)) throw new MediaError('QUOTA_EXCEEDED', chunked ? `an upload of ${maxBytes} bytes would exceed the storage quota of ${quota} bytes` : `storage quota of ${quota} bytes is used up`, { quotaBytes: quota, usedBytes: used });
+    }
+    const tags = Tags.normalize(t.tags);
+    /** @type {{ totalBytes: number, chunkSize: number, chunkCount: number }|null} */
+    let plan = null;
+    if (chunked) {
+      const maxChunk = this.options.maxChunkBytes ?? MediaService.DEFAULT_MAX_CHUNK_BYTES;
+      if (t.chunkSize !== undefined && (t.chunkSize < 1 || t.chunkSize > maxChunk)) throw new MediaError('INVALID_ARGUMENT', `chunkSize must be 1..${maxChunk}`, { maxChunkBytes: maxChunk });
+      const chunkSize = Math.min(t.chunkSize ?? maxChunk, maxBytes); // a file smaller than one chunk is one chunk
+      const chunkCount = Math.ceil(maxBytes / chunkSize);
+      if (chunkCount > MediaService.MAX_CHUNKS) throw new MediaError('INVALID_ARGUMENT', `the upload would need ${chunkCount} chunks; at most ${MediaService.MAX_CHUNKS} are allowed, use a larger chunkSize`, { maxChunks: MediaService.MAX_CHUNKS });
+      plan = { totalBytes: maxBytes, chunkSize, chunkCount };
     }
     const { token, expiresAt } = this.tickets.create({
       apiKeyId: t.apiKeyId, visibility: t.visibility ?? 'private', maxBytes, allowedTypes: t.allowedTypes ?? null, name: t.name ?? null,
-      ttlMs: this.options.uploadTicketTtlSec * 1000,
+      ttlMs: chunked ? (this.options.uploadTtlMs ?? MediaService.DEFAULT_UPLOAD_TTL_MS) : this.options.uploadTicketTtlSec * 1000,
+      totalBytes: plan?.totalBytes ?? null, chunkSize: plan?.chunkSize ?? null, tags,
     }, this.now());
-    return { token, uploadUrl: `${this.options.publicBaseUrl}/v1/uploads/${token}`, expiresAt, maxBytes, allowedTypes };
+    return { token, uploadUrl: `${this.options.publicBaseUrl}/v1/uploads/${token}`, expiresAt, maxBytes, allowedTypes, chunked: plan };
+  }
+
+  // ---------------------------------------------------------------- chunked uploads
+
+  /**
+   * The live chunked session behind a token, or the matching error.
+   * @param {string} token
+   * @returns {import('../types.js').TicketRow & { total_bytes: number, chunk_size: number }}
+   */
+  #chunkedSession(token) {
+    const ticket = this.tickets.live(token, this.now());
+    if (!ticket) throw new MediaError('INVALID_TICKET', 'upload ticket is invalid, used or expired');
+    if (ticket.total_bytes === null || ticket.chunk_size === null) throw new MediaError('NOT_CHUNKED', 'this ticket is a single PUT upload, not a chunked session');
+    return /** @type {any} */ (ticket);
+  }
+
+  /** @param {{ total_bytes: number, chunk_size: number }} s */
+  static #chunkCount(s) {
+    return Math.ceil(s.total_bytes / s.chunk_size);
+  }
+
+  /**
+   * Where a chunked session stands: which chunk indexes have arrived.
+   * @param {string} token
+   */
+  uploadStatus(token) {
+    const s = this.#chunkedSession(token);
+    const received = this.tickets.chunks(TicketStore.hash(token)).map((c) => c.idx);
+    return MediaService.#sessionView(s, received);
+  }
+
+  /** @param {import('../types.js').TicketRow & { total_bytes: number, chunk_size: number }} s @param {number[]} received */
+  static #sessionView(s, received) {
+    const chunkCount = MediaService.#chunkCount(s);
+    return { totalBytes: s.total_bytes, chunkSize: s.chunk_size, chunkCount, received, complete: received.length === chunkCount, expiresAt: s.expires_at, visibility: s.visibility, name: s.name, tags: s.tags ? JSON.parse(s.tags) : [] };
+  }
+
+  /**
+   * Store one chunk. Every chunk but the last must be exactly `chunkSize` long; the last one is
+   * whatever remains. An optional client checksum (`X-Chunk-Sha256`) is verified before the chunk
+   * counts as received. Re-sending an index replaces the earlier chunk.
+   * @param {string} token
+   * @param {number} index
+   * @param {NodeJS.ReadableStream} stream
+   * @param {{ sha256?: string }} [o]
+   */
+  async putChunk(token, index, stream, o = {}) {
+    const s = this.#chunkedSession(token);
+    const chunkCount = MediaService.#chunkCount(s);
+    if (index >= chunkCount) throw new MediaError('INVALID_ARGUMENT', `chunk index must be 0..${chunkCount - 1}`, { chunkCount });
+    const expected = index === chunkCount - 1 ? s.total_bytes - s.chunk_size * (chunkCount - 1) : s.chunk_size;
+    const hash = TicketStore.hash(token);
+    let written;
+    try {
+      written = await this.storage.writeChunk(hash, index, stream, { maxBytes: expected });
+    } catch (err) {
+      if (err instanceof UploadError) throw new MediaError(err.code === 'TOO_LARGE' ? 'CHUNK_SIZE_MISMATCH' : err.code, err.code === 'TOO_LARGE' ? `chunk ${index} must be exactly ${expected} bytes` : err.message, { index, expectedBytes: expected });
+      throw err;
+    }
+    if (written.size !== expected) {
+      await this.storage.discardChunks(hash).catch(() => {}); // keep the session consistent: a short chunk is never counted
+      this.tickets.forgetChunks(hash);
+      throw new MediaError('CHUNK_SIZE_MISMATCH', `chunk ${index} must be exactly ${expected} bytes, got ${written.size}; the session's chunks were discarded, send them again`, { index, expectedBytes: expected, receivedBytes: written.size });
+    }
+    if (o.sha256 !== undefined && o.sha256.toLowerCase() !== written.sha256) {
+      throw new MediaError('CHUNK_CHECKSUM_MISMATCH', `chunk ${index} arrived with sha256 ${written.sha256}, the client announced ${o.sha256}`, { index, sha256: written.sha256 });
+    }
+    this.tickets.chunkReceived(hash, { idx: index, size: written.size, sha256: written.sha256 }, this.now());
+    return this.uploadStatus(token);
+  }
+
+  /**
+   * Assemble the chunks into one upload: the same sniffing, scanning, normalisation and quota rules
+   * as a direct upload apply to the whole. The ticket is consumed on success and released on failure
+   * (the chunks stay until the session expires, so a `SCAN_UNAVAILABLE` can simply be retried).
+   * @param {string} token
+   * @param {{ name?: string|null }} [o]
+   * @returns {Promise<FileRecord>}
+   */
+  async completeUpload(token, o = {}) {
+    const s = this.#chunkedSession(token);
+    const hash = TicketStore.hash(token);
+    const chunkCount = MediaService.#chunkCount(s);
+    const have = new Set(this.tickets.chunks(hash).map((c) => c.idx));
+    const missing = Array.from({ length: chunkCount }, (_, i) => i).filter((i) => !have.has(i));
+    if (missing.length) throw new MediaError('UPLOAD_INCOMPLETE', `${missing.length} of ${chunkCount} chunks are missing`, { missing: missing.slice(0, 100), chunkCount });
+    const ticket = this.tickets.claim(token, this.now());
+    if (!ticket) throw new MediaError('INVALID_TICKET', 'upload ticket is invalid, used or expired');
+    try {
+      const record = await this.upload(this.storage.assembleChunks(hash, chunkCount), {
+        apiKeyId: ticket.api_key_id,
+        visibility: ticket.visibility,
+        maxBytes: ticket.max_bytes,
+        allowedTypes: ticket.allowed_types ? JSON.parse(ticket.allowed_types) : undefined,
+        name: o.name ?? ticket.name,
+        tags: ticket.tags ? JSON.parse(ticket.tags) : [],
+      });
+      this.tickets.complete(token, record.id);
+      this.tickets.forgetChunks(hash);
+      await this.storage.discardChunks(hash);
+      return record;
+    } catch (err) {
+      this.tickets.release(token);
+      throw err;
+    }
+  }
+
+  /**
+   * Abort a chunked session: its chunks are removed now instead of at expiry. A completed or
+   * unknown session answers `INVALID_TICKET`.
+   * @param {string} token
+   */
+  async abortUpload(token) {
+    this.#chunkedSession(token);
+    const hash = TicketStore.hash(token);
+    await this.storage.discardChunks(hash);
+    this.tickets.remove(hash);
   }
 
   /**
@@ -271,6 +415,10 @@ export class MediaService {
   async uploadWithTicket(token, stream, o = {}) {
     const ticket = this.tickets.claim(token, this.now());
     if (!ticket) throw new MediaError('INVALID_TICKET', 'upload ticket is invalid, used or expired');
+    if (ticket.total_bytes !== null) {
+      this.tickets.release(token);
+      throw new MediaError('INVALID_ARGUMENT', 'this ticket is a chunked session: send its chunks to /chunks/:index and complete it');
+    }
     try {
       const record = await this.upload(stream, {
         apiKeyId: ticket.api_key_id,
@@ -278,6 +426,7 @@ export class MediaService {
         maxBytes: ticket.max_bytes,
         allowedTypes: ticket.allowed_types ? JSON.parse(ticket.allowed_types) : undefined,
         name: o.name ?? ticket.name,
+        tags: ticket.tags ? JSON.parse(ticket.tags) : [],
       });
       this.tickets.complete(token, record.id);
       return record;
@@ -303,7 +452,7 @@ export class MediaService {
 
   /**
    * @param {string|null} apiKeyId  null = every key's files (admin keys).
-   * @param {{ limit: number, before?: { createdAt: number, id: string }, deleted?: boolean }} q  `deleted`: the trash instead of the live files.
+   * @param {Omit<import('../store/file-store.js').ListQuery, 'apiKeyId'>} q  `deleted`: the trash instead of the live files; `q`/`mime`/`sha256`/`tag` narrow it.
    */
   list(apiKeyId, q) {
     return this.files.list({ apiKeyId, ...q });
@@ -312,13 +461,17 @@ export class MediaService {
   /**
    * @param {string} id
    * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
-   * @param {{ visibility?: Visibility, name?: string }} patch
+   * @param {{ visibility?: Visibility, name?: string, tags?: string[] }} patch  `tags` replaces the whole set.
    * @returns {FileRecord}
    */
   update(id, apiKeyId, patch) {
     const f = this.get(id, apiKeyId);
-    const clean = { ...patch, ...(patch.name !== undefined ? { name: FileName.sanitize(patch.name, f.mime) } : {}) };
-    this.files.update(id, f.api_key_id, clean);
+    const clean = {
+      ...patch,
+      ...(patch.name !== undefined ? { name: FileName.sanitize(patch.name, f.mime) } : {}),
+      ...(patch.tags !== undefined ? { tags: Tags.normalize(patch.tags) } : {}),
+    };
+    this.files.update(id, f.api_key_id, clean, this.now());
     return this.get(id, apiKeyId);
   }
 
@@ -334,6 +487,32 @@ export class MediaService {
   }
 
   /**
+   * Remove a file for good, now: row, tags, and — when no other file shares the content — the
+   * object and its variants. Works on live files and on files in the trash. The bytes go through the
+   * same two-phase mark/finalize protocol as the grace-period purge, scoped to this one sha256, so a
+   * concurrent upload of identical content keeps them (see docs/READINESS.md "Purge/upload race").
+   * @param {string} id
+   * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
+   * @returns {Promise<{ bytesRemoved: boolean }>}
+   */
+  async purgeNow(id, apiKeyId) {
+    const f = this.files.byId(id);
+    if (!f || (apiKeyId !== undefined && f.api_key_id !== apiKeyId)) throw new MediaError('NOT_FOUND', 'file not found');
+    this.files.hardDelete(id, this.now());
+    this.files.markOrphanBlobs(f.sha256);
+    const confirmed = this.files.finalizeOrphanBlobs(f.sha256);
+    let bytesRemoved = false;
+    if (confirmed.length) {
+      const token = randomUUID();
+      const detached = await this.storage.detachForDelete({ kind: 'object', sha256: f.sha256 }, token);
+      if (detached) await this.storage.discardDetached(token);
+      bytesRemoved = detached;
+    }
+    this.log.info({ fileId: id, apiKeyId, sha256: f.sha256, bytesRemoved }, 'file purged');
+    return { bytesRemoved };
+  }
+
+  /**
    * Undo a soft delete within the grace period.
    * @param {string} id
    * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
@@ -342,7 +521,7 @@ export class MediaService {
   restore(id, apiKeyId) {
     const f = this.files.byId(id);
     if (!f || (apiKeyId !== undefined && f.api_key_id !== apiKeyId)) throw new MediaError('NOT_FOUND', 'file not found');
-    this.files.restore(id, f.api_key_id);
+    this.files.restore(id, f.api_key_id, this.now());
     return this.get(id, apiKeyId);
   }
 
@@ -506,11 +685,12 @@ export class MediaService {
    *    (the accepted disk leak the Stage 8.2 crash-window tests document). Runs every pass —
    *    startup, timer and manual alike — same as every step above; never touches the canonical
    *    namespaces, only quarantine's own.
-   * @returns {Promise<{ files: number, blobs: number, tickets: number, trashReconciled: number, trashSkipped: number, trashErrors: number, quarantine: number }>}
+   * 6. Expired chunked upload sessions lose their chunk files before `tickets.purge` drops the rows.
+   * @returns {Promise<{ files: number, blobs: number, tickets: number, uploads: number, trashReconciled: number, trashSkipped: number, trashErrors: number, quarantine: number }>}
    */
   async purge() {
     const now = this.now();
-    const files = this.files.purgeExpiredFiles(now - this.options.deleteGraceMs);
+    const files = this.files.purgeExpiredFiles(now - this.options.deleteGraceMs, now);
     this.files.markOrphanBlobs();
     const confirmed = this.files.finalizeOrphanBlobs();
     for (const sha256 of confirmed) {
@@ -530,13 +710,17 @@ export class MediaService {
       graceMs: this.options.trashGraceMs, maxEntries: this.options.trashMaxEntries, now,
     });
     if (trashErrors) this.log.error({ trashErrors }, 'trash reconciliation had failures; see storage-level logs/manual inspection');
+    let uploads = 0;
+    for (const hash of this.tickets.expiredChunked(now)) {
+      try { await this.storage.discardChunks(hash); uploads++; } catch (err) { this.log.error({ err }, 'failed to remove the chunks of an expired upload session'); }
+    }
     const tickets = this.tickets.purge(now);
     let quarantine = 0;
     for (const id of this.files.quarantineOlderThan(now - (this.options.quarantineDays ?? 30) * 86_400_000)) {
       await this.storage.removeQuarantined(id);
       if (this.files.quarantineRemove(id)) quarantine++;
     }
-    return { files, blobs: confirmed.length, tickets, trashReconciled, trashSkipped, trashErrors, quarantine };
+    return { files, blobs: confirmed.length, tickets, uploads, trashReconciled, trashSkipped, trashErrors, quarantine };
   }
 
   /**

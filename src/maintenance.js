@@ -1,7 +1,7 @@
-/** @typedef {{ files: number, blobs: number, tickets: number, trashReconciled: number, trashSkipped: number, trashErrors: number, quarantine: number }} PurgeResult */
+/** @typedef {{ files: number, blobs: number, tickets: number, uploads: number, trashReconciled: number, trashSkipped: number, trashErrors: number, quarantine: number }} PurgeResult */
 /** @typedef {PurgeResult & { errors: number }} MaintenanceResult errors: 1 when purge() itself threw (never happens today — purge() contains its own failures — kept so a caller never has to guess whether a result reflects a real run). */
 
-/** Periodic purge of soft-deleted files past the grace period, orphaned blobs and expired tickets. */
+/** Periodic purge of soft-deleted files past the grace period, orphaned blobs, expired tickets and the chunks of expired upload sessions. */
 export class Maintenance {
   static INTERVAL_MS = 3_600_000;
 
@@ -54,14 +54,14 @@ export class Maintenance {
       try {
         const r = await this.service.purge();
         const durationMs = Date.now() - startedAt;
-        if (trigger === 'manual' || r.files || r.blobs || r.tickets || r.trashReconciled || r.trashErrors || r.quarantine) {
+        if (trigger === 'manual' || r.files || r.blobs || r.tickets || r.uploads || r.trashReconciled || r.trashErrors || r.quarantine) {
           this.log.info({ trigger, durationMs, ...r }, 'maintenance run');
         }
         return { ...r, errors: 0 };
       } catch (err) {
         const durationMs = Date.now() - startedAt;
         this.log.error({ trigger, durationMs, err }, 'maintenance failed');
-        return { files: 0, blobs: 0, tickets: 0, trashReconciled: 0, trashSkipped: 0, trashErrors: 0, quarantine: 0, errors: 1 };
+        return { files: 0, blobs: 0, tickets: 0, uploads: 0, trashReconciled: 0, trashSkipped: 0, trashErrors: 0, quarantine: 0, errors: 1 };
       }
     })().finally(() => { this.running = null; });
     return this.running;

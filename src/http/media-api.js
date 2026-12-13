@@ -4,6 +4,7 @@ import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { MediaError } from '../domain/errors.js';
+import { Tags } from '../domain/tags.js';
 import { TicketStore } from '../store/ticket-store.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { Cors } from './cors.js';
@@ -32,9 +33,29 @@ class FileCursor {
 }
 
 /**
+ * Route constraint that branches on `?permanent=true`, so the soft delete and the immediate hard
+ * delete of `DELETE /v1/files/:id` are two routes with their own role, audit action and handler
+ * instead of one handler with an `if`. Derived from the raw URL before parsing: find-my-way asks
+ * for it while routing, when the query string is not parsed yet.
+ */
+const PERMANENT_RE = /[?&]permanent=true(?:&|$)/;
+export const permanentConstraint = {
+  name: 'permanent',
+  storage() {
+    /** @type {Record<string, unknown>} */ const handlers = {};
+    return { get: (/** @type {string} */ v) => handlers[v] || null, set: (/** @type {string} */ v, /** @type {unknown} */ store) => { handlers[v] = store; } };
+  },
+  /** @param {import('node:http').IncomingMessage} req */
+  deriveConstraint: (req) => (PERMANENT_RE.test(req.url ?? '') ? 'true' : undefined),
+  /** @param {unknown} value */
+  validate(value) { if (value !== 'true') throw new Error('the permanent constraint only takes "true"'); },
+  mustMatchWhenDerived: true,
+};
+
+/**
  * HTTP surface.
  *  - `/v1/*` (API key): upload, metadata, tickets, signing.
- *  - `/v1/uploads/:token` (ticket, browser): direct upload.
+ *  - `/v1/uploads/:token` (ticket, browser): direct upload, chunked sessions.
  *  - `/files/:id/:variant` (public or signed): delivery.
  */
 export class MediaApi {
@@ -46,16 +67,20 @@ export class MediaApi {
    * @param {MediaService} deps.service
    * @param {import('../db.js').Database} deps.db
    * @param {import('../store/file-store.js').FileStore} deps.files
+   * @param {import('../store/ticket-store.js').TicketStore|null} [deps.tickets]  For the open-sessions metric.
+   * @param {import('../outbox.js').Outbox|null} [deps.outbox]  For the outbox metric and the `file-events` capability.
    * @param {import('../types.js').Logger} [deps.logger]
    * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
    * @param {string} deps.version
    */
-  constructor({ config, audit, service, db, files, logger, version }) {
+  constructor({ config, audit, service, db, files, tickets = null, outbox = null, logger, version }) {
     this.config = config;
     this.audit = audit;
     this.service = service;
     this.db = db;
     this.files = files;
+    this.tickets = tickets;
+    this.outbox = outbox;
     this.logger = logger;
     this.version = version;
     this.auth = new ApiKeyAuth(config.apiKeys);
@@ -74,6 +99,7 @@ export class MediaApi {
       // The largest limit any key may have; each upload is then checked against its own key's limit.
       bodyLimit: Math.max(config.maxUploadBytes, ...Object.values(config.keyMaxUploadBytes)) + 1024,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
+      routerOptions: { constraints: { permanent: /** @type {any} */ (permanentConstraint) } },
     });
     // Uploads arrive as raw bodies of any type; hand the stream through untouched.
     app.addContentTypeParser('*', (_request, payload, done) => done(null, payload));
@@ -100,7 +126,7 @@ export class MediaApi {
     registerInfo(app, {
       service: 'atc-media',
       version: this.version,
-      capabilities: ['content-dedup', 'signed-urls', 'ticketed-uploads', 'soft-delete', 'variants', ...(config.clamd ? ['virus-scan'] : [])],
+      capabilities: ['content-dedup', 'signed-urls', 'ticketed-uploads', 'chunked-uploads', 'soft-delete', 'hard-delete', 'search', 'tags', 'variants', ...(config.clamd ? ['virus-scan'] : []), ...(this.outbox ? ['file-events'] : [])],
       schemaVersion: this.db.schemaVersion,
     });
     this.#registerDelivery(app);
@@ -126,6 +152,7 @@ export class MediaApi {
       sha256: f.sha256,
       visibility: f.visibility,
       owner: f.api_key_id,
+      tags: JSON.parse(f.tags_json ?? '[]'),
       createdAt: new Date(f.created_at).toISOString(),
       deletedAt: f.deleted_at === null ? null : new Date(f.deleted_at).toISOString(),
       urls: f.deleted_at === null ? this.service.urls(f, ttlSec) : null,
@@ -168,15 +195,43 @@ export class MediaApi {
     app.get('/files/:id/:variant', opts, handler);
   }
 
-  /** Ticketed browser upload: no API key, ticket is the credential. @param {FastifyInstance} app */
+  /** @param {ReturnType<MediaService['uploadStatus']>} s */
+  static #sessionView(s) {
+    return { ...s, expiresAt: new Date(s.expiresAt).toISOString() };
+  }
+
+  /**
+   * Ticketed browser uploads: no API key, the ticket is the credential. One `PUT` for a plain ticket;
+   * for a chunked session: chunk `PUT`s, status, completion and abort.
+   * @param {FastifyInstance} app
+   */
   #registerTicketUpload(app) {
+    const token = (/** @type {FastifyRequest} */ request) => /** @type {{ token: string }} */ (request.params).token;
     app.put('/v1/uploads/:token', { schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
-      const { token } = /** @type {{ token: string }} */ (request.params);
       const q = /** @type {{ name?: string }} */ (request.query);
-      const f = await this.service.uploadWithTicket(token, /** @type {NodeJS.ReadableStream} */ (request.raw), { name: q.name ?? MediaApi.#fileName(request) });
+      const f = await this.service.uploadWithTicket(token(request), /** @type {NodeJS.ReadableStream} */ (request.raw), { name: q.name ?? MediaApi.#fileName(request) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });
+    });
+    app.get('/v1/uploads/:token', { schema: { params: Schemas.tokenParams } }, async (request) => ({ upload: MediaApi.#sessionView(this.service.uploadStatus(token(request))) }));
+    app.put('/v1/uploads/:token/chunks/:index', { schema: { params: Schemas.chunkParams } }, async (request) => {
+      const header = request.headers['x-chunk-sha256'];
+      const sha256 = typeof header === 'string' && /^[0-9a-fA-F]{64}$/.test(header) ? header : undefined;
+      if (typeof header === 'string' && !sha256) throw new MediaError('INVALID_ARGUMENT', 'X-Chunk-Sha256 must be 64 hex characters');
+      const status = await this.service.putChunk(token(request), Number(/** @type {{ index: string }} */ (request.params).index), /** @type {NodeJS.ReadableStream} */ (request.raw), { sha256 });
+      return { upload: MediaApi.#sessionView(status) };
+    });
+    app.post('/v1/uploads/:token/complete', { schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
+      const q = /** @type {{ name?: string }} */ (request.query);
+      const f = await this.service.completeUpload(token(request), { name: q.name ?? MediaApi.#fileName(request) });
+      this.counters.uploads += 1;
+      reply.header('location', `/v1/files/${f.id}`);
+      return reply.code(201).send({ file: this.#view(f) });
+    });
+    app.delete('/v1/uploads/:token', { schema: { params: Schemas.tokenParams } }, async (request, reply) => {
+      await this.service.abortUpload(token(request));
+      return reply.code(204).send();
     });
   }
 
@@ -208,9 +263,9 @@ export class MediaApi {
     const read = { preValidation: ApiKeyAuth.require('read') };
     const write = { preValidation: ApiKeyAuth.require('write') };
     const admin = { preValidation: ApiKeyAuth.require('admin') };
-    api.put('/files', { ...write, config: { audit: AuditClient.route('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
-      const q = /** @type {{ visibility?: 'public'|'private', name?: string }} */ (request.query);
-      const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { apiKeyId: request.apiKeyId, visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request) });
+    api.put('/files', { ...write, config: { audit: AuditClient.route('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility, tags: b?.file?.tags })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
+      const q = /** @type {{ visibility?: 'public'|'private', name?: string, tags?: string }} */ (request.query);
+      const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { apiKeyId: request.apiKeyId, visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request), tags: Tags.fromCsv(q.tags) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });
@@ -219,11 +274,11 @@ export class MediaApi {
     api.get('/usage', read, async (request) => s.usage(request.apiKeyId));
 
     api.get('/files', { ...read, schema: { querystring: Schemas.listQuery } }, async (request) => {
-      const q = /** @type {{ limit?: string, cursor?: string, owner?: string, deleted?: string }} */ (request.query);
+      const q = /** @type {{ limit?: string, cursor?: string, owner?: string, deleted?: string, q?: string, mime?: string, sha256?: string, tag?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 20;
       const scope = this.#scope(request);
-      // `deleted=true` browses the trash: soft-deleted files still inside TRASH_GRACE_MS, restorable by id.
-      const rows = s.list(scope ?? q.owner ?? null, { limit: limit + 1, before: q.cursor ? FileCursor.decode(q.cursor) : undefined, deleted: q.deleted === 'true' });
+      // `deleted=true` browses the trash: soft-deleted files still inside DELETE_GRACE_DAYS, restorable by id.
+      const rows = s.list(scope ?? q.owner ?? null, { limit: limit + 1, before: q.cursor ? FileCursor.decode(q.cursor) : undefined, deleted: q.deleted === 'true', q: q.q, mime: q.mime, sha256: q.sha256, tag: q.tag });
       const items = rows.slice(0, limit);
       const last = items.at(-1);
       return { items: items.map((f) => this.#view(f)), nextCursor: rows.length > limit && last ? FileCursor.encode(last) : null };
@@ -237,8 +292,14 @@ export class MediaApi {
       file: this.#view(s.update(/** @type {{ id: string }} */ (request.params).id, this.#scope(request), /** @type {any} */ (request.body))),
     }));
 
-    api.delete('/files/:id', { ...write, config: { audit: AuditClient.route('atc-media.file.delete', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams } }, async (request, reply) => {
+    api.delete('/files/:id', { ...write, config: { audit: AuditClient.route('atc-media.file.delete', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams, querystring: Schemas.deleteQuery } }, async (request, reply) => {
       s.delete(/** @type {{ id: string }} */ (request.params).id, this.#scope(request));
+      return reply.code(204).send();
+    });
+
+    // `?permanent=true`: the same path, routed by the constraint above to an admin-only hard delete with its own audit action.
+    api.delete('/files/:id', { constraints: { permanent: 'true' }, ...admin, config: { audit: AuditClient.route('atc-media.file.purge', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams, querystring: Schemas.deleteQuery } }, async (request, reply) => {
+      await s.purgeNow(/** @type {{ id: string }} */ (request.params).id, this.#scope(request));
       return reply.code(204).send();
     });
 
@@ -254,7 +315,7 @@ export class MediaApi {
       return { urls: s.urls(f, ttl) };
     });
 
-    api.post('/uploads', { ...write, config: { audit: AuditClient.route('atc-media.upload.ticket', (_r, b) => ({ type: 'ticket', id: TicketStore.hash(b.token) })) },  schema: { body: Schemas.ticketBody } }, async (request, reply) => {
+    api.post('/uploads', { ...write, config: { audit: AuditClient.route('atc-media.upload.ticket', (_r, b) => ({ type: 'ticket', id: TicketStore.hash(b.token) }), (_r, b) => (b?.chunked ? { chunked: b.chunked } : undefined)) },  schema: { body: Schemas.ticketBody } }, async (request, reply) => {
       const body = /** @type {any} */ (request.body ?? {});
       const t = s.createTicket({ apiKeyId: request.apiKeyId, ...body });
       return reply.code(201).send({ ...t, expiresAt: new Date(t.expiresAt).toISOString(), method: 'PUT' });
@@ -287,6 +348,8 @@ export class MediaApi {
         '# HELP media_stored_bytes Bytes of stored originals.', '# TYPE media_stored_bytes gauge', `media_stored_bytes ${st.bytes}`,
         '# HELP media_storage_free_bytes Free bytes on the data volume (only with MIN_FREE_BYTES set).', '# TYPE media_storage_free_bytes gauge', ...(this.config.minFreeBytes ? [`media_storage_free_bytes ${await this.service.storage.freeBytes() ?? 0}`] : []),
         '# HELP media_quarantined Infected uploads kept in quarantine.', '# TYPE media_quarantined gauge', `media_quarantined ${this.files.quarantineCount()}`,
+        ...(this.tickets ? ['# HELP media_chunked_uploads Chunked upload sessions still open.', '# TYPE media_chunked_uploads gauge', `media_chunked_uploads ${this.tickets.openChunked(Date.now())}`] : []),
+        ...(this.outbox ? ['# HELP media_outbox File events waiting for atc-webhook-out (pending) or given up (dead).', '# TYPE media_outbox gauge', ...Object.entries(this.outbox.stats()).map(([state, n]) => `media_outbox{state="${state}"} ${n}`)] : []),
         '# HELP media_uploads_total Successful uploads since start.', '# TYPE media_uploads_total counter', `media_uploads_total ${this.counters.uploads}`,
         '# HELP media_downloads_total Delivery requests since start.', '# TYPE media_downloads_total counter', `media_downloads_total ${this.counters.downloads}`,
         '# HELP media_downloaded_bytes_total Bytes requested since start.', '# TYPE media_downloaded_bytes_total counter', `media_downloaded_bytes_total ${this.counters.bytesOut}`,

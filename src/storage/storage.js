@@ -237,4 +237,35 @@ export class Storage {
   async reconcileTrash(o) {
     throw new Error('Storage.reconcileTrash must be overridden');
   }
+
+  /**
+   * Receive one chunk of a chunked upload session: hashed and size-capped while streaming, stored
+   * under (`uploadId`, `index`) so the session survives a restart. Writing the same index again
+   * replaces the earlier chunk atomically (a client retry after a lost response). `uploadId` is the
+   * session's token hash (64 hex characters), never the token itself.
+   * @param {string} uploadId
+   * @param {number} index
+   * @param {NodeJS.ReadableStream} source
+   * @param {{ maxBytes: number }} o
+   * @returns {Promise<{ size: number, sha256: string }>}
+   */
+  async writeChunk(uploadId, index, source, o) {
+    throw new Error('Storage.writeChunk must be overridden');
+  }
+
+  /**
+   * The chunks `0..count-1` of a session as one readable stream, in order, for `writeTemp`. A
+   * missing chunk fails the stream; the caller checks completeness against its own records first.
+   * @param {string} uploadId
+   * @param {number} count
+   * @returns {NodeJS.ReadableStream}
+   */
+  assembleChunks(uploadId, count) {
+    throw new Error('Storage.assembleChunks must be overridden');
+  }
+
+  /** Remove every chunk of a session (completed, aborted or expired). Missing is fine. @param {string} uploadId */
+  async discardChunks(uploadId) {
+    throw new Error('Storage.discardChunks must be overridden');
+  }
 }

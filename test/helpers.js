@@ -65,10 +65,11 @@ export const silentLog = /** @type {any} */ (new Proxy({}, {
 /**
  * Fully wired MediaService on a temp directory and in-memory database.
  * @param {Record<string, string>} [envOverrides]
- * @param {{ images?: any, scanner?: any }} [deps] `images`: an `ImageProcessor`-shaped stand-in for controlling variant-generation timing/outcome in tests.
+ * @param {{ images?: any, scanner?: any, events?: boolean }} [deps] `images`: an `ImageProcessor`-shaped stand-in for controlling variant-generation timing/outcome in tests; `events`: record file events in an outbox (returned as `outbox`).
  */
 export async function testMediaService(envOverrides = {}, deps = {}) {
   const { FileStore } = await import('../src/store/file-store.js');
+  const { Outbox } = await import('../src/outbox.js');
   const { TicketStore } = await import('../src/store/ticket-store.js');
   const { ImageProcessor } = await import('../src/domain/image-processor.js');
   const { MediaService } = await import('../src/domain/media-service.js');
@@ -76,7 +77,8 @@ export async function testMediaService(envOverrides = {}, deps = {}) {
   const config = testConfig(envOverrides);
   const { dir, cleanup } = tempDir();
   const db = testDb();
-  const files = new FileStore(db);
+  const outbox = deps.events ? new Outbox(db) : null;
+  const files = new FileStore(db, { outbox });
   const tickets = new TicketStore(db);
   const storage = await testStorage(dir);
   const clock = { now: Date.now() };
@@ -93,8 +95,9 @@ export async function testMediaService(envOverrides = {}, deps = {}) {
       deleteGraceMs: config.deleteGraceDays * 86_400_000,
       maxConcurrentVariants: config.maxConcurrentVariants, variantWaitTimeoutMs: config.variantWaitTimeoutMs,
       trashGraceMs: config.trashGraceMs, trashMaxEntries: config.trashMaxEntries,
+      maxChunkBytes: config.maxChunkBytes, uploadTtlMs: config.uploadTtlMinutes * 60_000,
     },
     now: () => clock.now,
   });
-  return { service, config, db, files, tickets, storage, clock, dir, cleanup };
+  return { service, config, db, files, tickets, outbox, storage, clock, dir, cleanup };
 }

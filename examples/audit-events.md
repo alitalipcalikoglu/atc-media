@@ -17,12 +17,13 @@ One event per completed write request, `outcome: "success"` for 2xx, `outcome: "
 |---|---|
 | `atc-media.file.upload` | `PUT /v1/files` |
 | `atc-media.file.update` | `PATCH /v1/files/:id` |
-| `atc-media.file.delete` | `DELETE /v1/files/:id` |
+| `atc-media.file.delete` | `DELETE /v1/files/:id` (soft delete) |
+| `atc-media.file.purge` | `DELETE /v1/files/:id?permanent=true` (admin; `denied` when another role tries) |
 | `atc-media.file.restore` | `POST /v1/files/:id/restore` |
-| `atc-media.upload.ticket` | `POST /v1/uploads` |
+| `atc-media.upload.ticket` | `POST /v1/uploads` (`meta.chunked` carries the chunk plan of a session) |
 | `atc-media.quarantine.delete` | `DELETE /v1/quarantine/:id` |
 
-For `atc-media.upload.ticket` the target is `{ type: "ticket", id: <sha256 hex of the token> }`, the same hash the ticket is stored under. The plaintext token is never forwarded.
+For `atc-media.upload.ticket` the target is `{ type: "ticket", id: <sha256 hex of the token> }`, the same hash the ticket is stored under. The plaintext token is never forwarded. The ticket-credential routes (`PUT /v1/uploads/:token`, the chunk, complete and abort routes) have no API key and therefore no actor; they are not audit events. The file they create is visible through its `file.created` event ([file-events.md](file-events.md)) and the audit trail of the ticket that allowed it.
 
 ## Event shape
 

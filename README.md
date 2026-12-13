@@ -54,7 +54,7 @@ npm run typecheck
 
 **Purpose:** content-addressed file storage, ticketed uploads, and signed delivery.
 
-**Responsibilities:** dedup by sha256; ticketed browser uploads; public/private visibility; signed, time-limited delivery URLs; variant generation; soft delete/restore; purge.
+**Responsibilities:** dedup by sha256; ticketed browser uploads and chunked, resumable sessions; public/private visibility; signed, time-limited delivery URLs; variant generation; search and tags; soft delete/restore, immediate purge; file events.
 
 **Non-responsibilities:** media ≠ CDN/object-store implementation — today's `LocalStorage` is disk-only, single-node; the `Storage` interface (a later stage) is a seam for a future backend, not a claim that one exists. It is not a general blob store for other services' internal files — everything goes through this same public, ticketed/signed API, never a shared disk path.
 
@@ -65,24 +65,28 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/health`, `/ready`, `/v1/info` | none | Liveness; readiness (database and data directory writable, cached 30 s); service identity (version, API version, capabilities, schema version, service-core version). |
-| PUT | `/v1/files?visibility=&name=` | API key | Upload raw body. `201` with `file`. Headers: `Content-Type`, `X-File-Name`. |
-| GET | `/v1/files?limit=&cursor=&owner=&deleted=` | API key | Own files, newest first; admin keys see every key's files, `owner` narrows. `deleted=true` lists the trash instead (soft-deleted, not yet purged; `deletedAt` set, `urls` null) so a file can be found and restored without remembering its id. |
-| GET / PATCH / DELETE | `/v1/files/:id` | API key | Metadata; change `visibility` / `name`; soft delete (`204`). |
+| PUT | `/v1/files?visibility=&name=&tags=` | API key | Upload raw body. `201` with `file`. Headers: `Content-Type`, `X-File-Name`. `tags` comma separated. |
+| GET | `/v1/files?limit=&cursor=&owner=&deleted=&q=&mime=&sha256=&tag=` | API key | Own files, newest first; admin keys see every key's files, `owner` narrows. `deleted=true` lists the trash instead (soft-deleted, not yet purged; `deletedAt` set, `urls` null). `q` is a case-insensitive name substring, `mime`/`sha256`/`tag` exact; filters combine. |
+| GET / PATCH / DELETE | `/v1/files/:id` | API key | Metadata; change `visibility` / `name` / `tags` (the set is replaced); soft delete (`204`). |
+| DELETE | `/v1/files/:id?permanent=true` | admin key | Remove the row, its tags and, unless another file shares the bytes, the object and variants now; live or trashed; no undo. Audited as `atc-media.file.purge`. |
 | POST | `/v1/files/:id/restore` | API key | Undo a soft delete within the grace period. |
 | POST | `/v1/files/:id/urls?ttl=` | API key | Fresh URLs (signed for private files, `ttl` seconds, max 7 days). |
-| POST | `/v1/uploads` | API key | Create an upload ticket `{ visibility?, maxBytes?, allowedTypes?, name? }` → `{ token, uploadUrl, method: "PUT", expiresAt, maxBytes, allowedTypes }`. |
+| POST | `/v1/uploads` | API key | Create an upload ticket `{ visibility?, maxBytes?, allowedTypes?, name?, tags? }` → `{ token, uploadUrl, method: "PUT", expiresAt, maxBytes, allowedTypes, chunked: null }`. With `totalBytes` (and optional `chunkSize`) the ticket is a chunked session and `chunked` carries `{ totalBytes, chunkSize, chunkCount }`; limit and quota are checked here. |
 | PUT | `/v1/uploads/:token?name=` | ticket | Direct upload from a browser. Single use, constrained by the ticket. `201` with `file`. |
+| PUT | `/v1/uploads/:token/chunks/:index` | ticket | One chunk of a session (exactly `chunkSize` bytes except the last; optional `X-Chunk-Sha256`). Any order, re-sendable. Answers the session with `received`. |
+| GET / DELETE | `/v1/uploads/:token` | ticket | Session status (`received`, `complete`) to resume after a drop; abort (chunks removed now). |
+| POST | `/v1/uploads/:token/complete?name=` | ticket | Assemble the chunks through the normal upload pipeline. `201` with `file`; `409 UPLOAD_INCOMPLETE` lists missing indexes. |
 | GET / HEAD | `/files/:id/original` | public or `exp`+`sig` | The stored bytes. |
 | GET / HEAD | `/files/:id/:variant` | public or `exp`+`sig` | Image variant as WebP. |
 | GET | `/v1/quarantine?limit=&cursor=` | admin key | Uploads the virus scan rejected: `{ items: [{ id, owner, name, mime, size, sha256, signature, createdAt }], nextCursor }`. |
 | DELETE | `/v1/quarantine/:id` | admin key | Remove one quarantined upload and its bytes (`204`). |
-| GET | `/metrics` | API key | Prometheus text: files, blobs, bytes, uploads, downloads. |
+| GET | `/metrics` | API key | Prometheus text: files, blobs, bytes, uploads, downloads, open chunked sessions, event outbox. |
 
-`file` shape: `{ id, name, mime, size, width, height, sha256, visibility, owner, createdAt, urls: { original, thumb, … } }` where each url is `{ url, expiresAt }` (`expiresAt` null for public files).
+`file` shape: `{ id, name, mime, size, width, height, sha256, visibility, owner, tags, createdAt, deletedAt, urls: { original, thumb, … } }` where each url is `{ url, expiresAt }` (`expiresAt` null for public files); `tags` is sorted, at most 20 of 1..40 characters each.
 
 Delivery headers: strong `ETag` (304 on `If-None-Match`), `Accept-Ranges: bytes` with single-range `206`/`416`, `Cache-Control: public, max-age=31536000, immutable` for public files and `no-store` for private ones, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`. Images are `inline`; PDFs and everything else are `attachment` with `X-Frame-Options: DENY`.
 
-Error codes: `UNSUPPORTED_TYPE` (415), `TOO_LARGE`, `SCAN_SIZE_LIMIT` (413), `INVALID_IMAGE`, `INFECTED` (422), `SCAN_UNAVAILABLE`, `VARIANT_BUSY` (503), `EMPTY`, `STREAM_ERROR`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `NOT_AN_IMAGE`, `VALIDATION_FAILED` (400), `INVALID_TICKET`, `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND`, `UNKNOWN_VARIANT` (404), `RATE_LIMITED` (429), `QUOTA_EXCEEDED`, `STORAGE_FULL` (507: here a quota is storage, so the status is Insufficient Storage, unlike notify's 429 send quota). Full contract: [openapi.yaml](openapi.yaml).
+Error codes: `UNSUPPORTED_TYPE` (415), `TOO_LARGE`, `SCAN_SIZE_LIMIT` (413), `INVALID_IMAGE`, `INFECTED` (422), `SCAN_UNAVAILABLE`, `VARIANT_BUSY` (503), `EMPTY`, `STREAM_ERROR`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `NOT_AN_IMAGE`, `NOT_CHUNKED`, `CHUNK_SIZE_MISMATCH`, `CHUNK_CHECKSUM_MISMATCH`, `VALIDATION_FAILED` (400), `INVALID_TICKET`, `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND`, `UNKNOWN_VARIANT` (404), `UPLOAD_INCOMPLETE` (409), `RATE_LIMITED` (429), `QUOTA_EXCEEDED`, `STORAGE_FULL` (507: here a quota is storage, so the status is Insufficient Storage, unlike notify's 429 send quota). Full contract: [openapi.yaml](openapi.yaml).
 
 ### Typical flows
 
@@ -102,6 +106,8 @@ Browser upload without proxying through your backend:
 
 Private file for a signed-in user: backend calls `POST /v1/files/:id/urls?ttl=300` and embeds `urls.medium.url` in the page.
 
+Large or unreliable upload: `POST /v1/uploads` with `totalBytes`, then `PUT …/chunks/:index` for every chunk (parallel, any order, re-send what failed), `GET …` to see what arrived after a drop, `POST …/complete`. See [examples/chunked-uploads.md](examples/chunked-uploads.md).
+
 ## Examples
 
 Scenario walkthroughs for every feature live in [examples/](examples/README.md).
@@ -115,7 +121,9 @@ Required: `MEDIA_API_KEYS`, `PUBLIC_BASE_URL`, `SIGNING_SECRET`. `PUBLIC_BASE_UR
 - `STORAGE_DRIVER` (default `local`) — which `Storage` backend to use. `local` (`LocalStorage`) is the only value that exists today; anything else fails startup immediately with a `ConfigError`, never a silent fallback. See "Code layout" for the `Storage` interface itself.
 - `MAX_CONCURRENT_VARIANTS` (default `4`) and `VARIANT_WAIT_TIMEOUT_MS` (default `30000`) — bound CPU-heavy on-demand variant generation; see "Scaling model" below for the exact semantics.
 - `CLAMD_HOST`, `CLAMD_PORT` (default `3310`), `CLAMD_TIMEOUT_MS` (default `30000`), `SCAN_FAIL_OPEN` (default `false`), `QUARANTINE_DAYS` (default `30`) — the optional virus scan; see "Model".
-- `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) — the shutdown budget for delivering the audit backlog. The force-exit budget is `CLAMD_TIMEOUT_MS` + `VARIANT_WAIT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (70 000 ms by default); PM2's `kill_timeout` (75 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
+- `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) — the shutdown budget for delivering the audit backlog. The force-exit budget is `CLAMD_TIMEOUT_MS` + `VARIANT_WAIT_TIMEOUT_MS` + `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (80 000 ms by default); PM2's `kill_timeout` (90 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
+- `MAX_CHUNK_BYTES` (default `8388608`, 8 MiB; 64 KiB..1 GiB) and `UPLOAD_TTL_MINUTES` (default `60`; 1..1440) — the largest chunk of a chunked upload session and how long a session stays open; chunks of expired sessions are removed by maintenance.
+- `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY` (both or neither; https only, `ALLOW_INSECURE_URLS=true` for a local install) and `WEBHOOK_OUT_TIMEOUT_MS` (default `10000`; 500..30000) — publish `file.created|updated|deleted|restored|purged` to atc-webhook-out; see [examples/file-events.md](examples/file-events.md).
 - `ADMIN_KEYS` — comma-separated key ids from `MEDIA_API_KEYS` that get the `admin` role (same as `:admin` on the entry) with access to every key's files and the quarantine; an unknown id fails startup.
 - `TRASH_GRACE_MS` (default `3600000`, one hour) and `TRASH_MAX_ENTRIES` (default `1000`) — trash reconciliation's age threshold and per-run cap; see "Maintenance" below.
 
@@ -152,7 +160,8 @@ still in the wild was generated.
 - Re-encoding images removes metadata (location, device, author) and neutralises polyglot payloads.
 - Names are sanitised (no path separators, control characters or quotes), length-capped, and get the real extension. `Content-Disposition` carries an ASCII fallback plus RFC 6266 `filename*`.
 - Signed URLs use HMAC-SHA256 with constant-time verification; expiry is part of the signed data.
-- Upload tickets are single use, expire, are stored hashed, and carry their own type and size limits; a failed upload releases the ticket so the client can retry.
+- Upload tickets are single use, expire, are stored hashed, and carry their own type and size limits; a failed upload releases the ticket so the client can retry. A chunked session is a ticket with a fixed size: limit and quota are checked when it is created, every chunk is size-checked while streaming and stored under the token's hash (the token never touches the disk), and the assembled file goes through the full upload pipeline, so a session cannot bypass any check a direct upload faces.
+- `DELETE …?permanent=true` is the one irreversible route; it needs the `admin` role and its own audit action, and it is excluded from the platform's MCP tools.
 - Temp files live under the data directory with mode 0600 and are wiped on start.
 - Container runs as the unprivileged `node` user.
 
@@ -165,8 +174,10 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Application` | `src/application.js` | Wiring, startup, graceful shutdown |
 | `Config`, `VariantPreset` | `src/config.js` | Validated environment, preset parsing |
 | `Database` | `src/db.js` | SQLite connection, migrations, transactions |
-| `FileStore`, `TicketStore` | `src/store/` | Blobs, files, upload tickets; `FileStore`'s two-phase mark/finalize purge protocol (Stage 8.1) closes the purge-vs-concurrent-upload race — see `docs/READINESS.md` |
-| `Storage` | `src/storage/storage.js` | The storage contract (Stage 8) — `prepare`/`check`/`tempKey`/`writeTemp`/`commit`/`writeAtomic`/`exists`/`open`/`stat`/`localPath`/`remove`/`discard` — everything `MediaService` depends on; a filesystem path never crosses it except through the explicit, nullable `localPath` escape hatch |
+| `FileStore`, `TicketStore` | `src/store/` | Blobs, files, tags, search; upload tickets and chunked sessions; `FileStore`'s two-phase mark/finalize purge protocol (Stage 8.1) closes the purge-vs-concurrent-upload race — see `docs/READINESS.md`; every file change writes its event to the outbox in the same transaction |
+| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | File events: durable rows, at-least-once delivery to atc-webhook-out with backoff and idempotency keys |
+| `Tags` | `src/domain/tags.js` | Tag shape and normalisation (20 x 40 characters, no commas) |
+| `Storage` | `src/storage/storage.js` | The storage contract (Stage 8) — `prepare`/`check`/`tempKey`/`writeTemp`/`commit`/`writeAtomic`/`exists`/`open`/`stat`/`localPath`/`remove`/`discard`, plus `writeChunk`/`assembleChunks`/`discardChunks` for sessions — everything `MediaService` depends on; a filesystem path never crosses it except through the explicit, nullable `localPath` escape hatch |
 | `LocalStorage`, `TypeSniffer` | `src/storage/` | The only `Storage` implementation today; content-addressed objects, hashed streaming receive, magic bytes |
 | `ImageProcessor` | `src/domain/image-processor.js` | Inspect, normalise, variants (sharp) |
 | `MediaService` | `src/domain/media-service.js` | All use-cases; talks to bytes only through `Storage` |
@@ -174,7 +185,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `FileName`, `MediaError` | `src/domain/` | Safe names, error codes |
 | `UrlSigner` | `src/url-signer.js` | HMAC signed URLs |
 | `MediaApi`, `FileServer`, `Cors`, `ApiKeyAuth`, `Schemas` | `src/http/` | Routes, delivery, browser access |
-| `Maintenance` | `src/maintenance.js` | Purge on three triggers (hourly, startup, manual via `stack maintenance media`); see "Maintenance" |
+| `Maintenance` | `src/maintenance.js` | Purge on three triggers (hourly, startup, manual via `stack maintenance media`), including the chunks of expired upload sessions; see "Maintenance" |
 
 ## Out of scope by design
 
@@ -186,6 +197,10 @@ Class-based; dependencies are injected through constructors, `src/application.js
 ## Audit events
 
 With `AUDIT_URL` and `AUDIT_API_KEY` set, every completed write request is forwarded to the audit service as one event (`success`, or `denied` on 403) with the calling key as actor, the affected entity as target, client IP, user agent and request id. Events are buffered and sent in batches; the audit service being down never fails a request. Actions: see [examples/audit-events.md](examples/audit-events.md).
+
+## File events
+
+With `WEBHOOK_OUT_URL` and `WEBHOOK_OUT_API_KEY` set, every file change (`file.created`, `file.updated`, `file.deleted`, `file.restored`, `file.purged`) is written to an outbox table in the same transaction as the change and delivered to atc-webhook-out at least once, in order, with an idempotency key per event; subscribers register there. See [examples/file-events.md](examples/file-events.md).
 
 ## Scaling model
 
@@ -224,7 +239,7 @@ trace-id is continued with a fresh span-id for this hop, both logged as `traceId
 ## Maintenance
 
 `Maintenance` (`src/maintenance.js`) purges soft-deleted files past `DELETE_GRACE_DAYS`, finalizes
-orphaned blobs, purges expired upload tickets, and reconciles `trash/` (see below) — on three
+orphaned blobs, purges expired upload tickets and the chunks of expired chunked sessions, and reconciles `trash/` (see below) — on three
 triggers, all running the exact same `MediaService#purge()`: the hourly timer, one eager run at
 startup, and an operator-triggered manual run. There is **no HTTP route** for the manual trigger —
 maintenance touches the whole data directory and is an operator task, not something an API
@@ -246,7 +261,7 @@ the timer and startup-eager runs safe against each other (see `docs/READINESS.md
 race"), not by anything specific to being in the same process — proven directly in
 `test/maintenance-concurrency.test.js` with two fully independent `MediaService` instances sharing
 one real database file and data directory. The result is a bounded, machine-readable, secret- and
-path-free summary: `{ files, blobs, tickets, trashReconciled, trashSkipped, trashErrors, quarantine, errors }` (`quarantine` = infected uploads older than `QUARANTINE_DAYS` removed).
+path-free summary: `{ files, blobs, tickets, uploads, trashReconciled, trashSkipped, trashErrors, quarantine, errors }` (`uploads` = expired chunked sessions whose chunks were removed, `quarantine` = infected uploads older than `QUARANTINE_DAYS` removed).
 
 **Trash reconciliation** (`LocalStorage#reconcileTrash`) closes the one remaining disk leak in the
 purge protocol: `detachForDelete()` quarantines an object's bytes into `trash/<token>.object`(`

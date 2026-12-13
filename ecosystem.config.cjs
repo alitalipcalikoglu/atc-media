@@ -20,9 +20,9 @@ module.exports = {
       wait_ready: true,         // process.send('ready') after listen()
       listen_timeout: 10000,
       // SIGTERM → finish in-flight uploads/downloads → maintenance stop → audit drain → close. Must exceed the service's own
-      // force-exit (Config.forceExitMs = CLAMD_TIMEOUT_MS + VARIANT_WAIT_TIMEOUT_MS + AUDIT_DRAIN_MS + 5000 margin
-      // = 30 000 + 30 000 + 5 000 + 5 000 = 70 000 ms with the default .env); raise it when you raise those.
-      kill_timeout: 75000,
+      // force-exit (Config.forceExitMs = CLAMD_TIMEOUT_MS + VARIANT_WAIT_TIMEOUT_MS + WEBHOOK_OUT_TIMEOUT_MS + AUDIT_DRAIN_MS + 5000 margin
+      // = 30 000 + 30 000 + 10 000 + 5 000 + 5 000 = 80 000 ms with the default .env); raise it when you raise those.
+      kill_timeout: 90000,
       merge_logs: true,
       env: { NODE_ENV: 'production' },
     },

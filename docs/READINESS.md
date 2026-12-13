@@ -21,9 +21,9 @@ upload is streamed to a ClamAV daemon (INSTREAM); an infected file is quarantine
 ## Persistence
 
 SQLite (`DB_PATH`): `blobs` (sha256-keyed), `files` (references a blob, soft-delete via
-`deleted_at`), `upload_tickets` (hashed token, single use), `quarantine` (infected uploads). 3
+`deleted_at`, `name_norm` for search), `file_tags`, `upload_tickets` (hashed token, single use; chunked sessions carry `total_bytes`/`chunk_size`) with `upload_chunks`, `quarantine` (infected uploads), `outbox` (file events). 4
 migrations by `user_version` (v1 base schema, v2 the Stage 8.1 purge token on `blobs`, v3 the
-`quarantine` table), applied in order on start. Object storage on disk:
+`quarantine` table, v4 search column, tags, chunked uploads and the event outbox), applied in order on start. Object storage on disk:
 `<dataDir>/objects/<sha2>/<sha4>/<sha256>` (immutable originals), `<dataDir>/variants/<sha256>/
 <name>.webp` (derived), `<dataDir>/tmp/<uuid>` (in-flight uploads, written with `flags:'wx', mode
 0600`, moved into place with `rename`), `<dataDir>/trash/<token>.object` / `<token>.variants`
@@ -46,13 +46,13 @@ cause is logged, never returned, since the route needs no credentials.
 ## Graceful shutdown
 
 SIGTERM/SIGINT → `app.close()` (in-flight uploads/downloads finish streaming) → stop maintenance →
-`audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered audit events with backoff
+stop the event publisher (the outbox pass in flight finishes delivering its event) → `audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered audit events with backoff
 until the buffer is empty or the budget is spent) → `audit.close()` (one last request per pending
 batch, no backoff; what still fails is lost and logged once) → close the database → exit 0. The
 force-exit budget is derived, not fixed: `Config.forceExitMs` = `CLAMD_TIMEOUT_MS` (30 000, the
 longest server-bounded step of an upload) + `VARIANT_WAIT_TIMEOUT_MS` (30 000, the longest wait of a
-download) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin = 70 000 ms by default; PM2 `kill_timeout` is
-75 000 ms and must stay above it (`test/shutdown.test.js` checks the default). Streams have no
+download) + `WEBHOOK_OUT_TIMEOUT_MS` (10 000, one file event delivery) + `AUDIT_DRAIN_MS` (5 000) +
+5 000 margin = 80 000 ms by default; PM2 `kill_timeout` is 90 000 ms and must stay above it (`test/shutdown.test.js` checks the default). Streams have no
 server-side timeout by design (large uploads on slow links): one still open when the budget is spent
 is cut by the force-exit and the client retries. An unhandled rejection runs the same steps and
 exits 1.

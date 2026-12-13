@@ -45,7 +45,7 @@ test('GET /v1/info reports service identity and current capabilities', async () 
   assert.equal(body.service, 'atc-media');
   assert.equal(body.version, PACKAGE_VERSION);
   assert.equal(body.apiVersion, 'v1');
-  assert.deepEqual(body.capabilities, ['content-dedup', 'signed-urls', 'ticketed-uploads', 'soft-delete', 'variants']);
+  assert.deepEqual(body.capabilities, ['content-dedup', 'signed-urls', 'ticketed-uploads', 'chunked-uploads', 'soft-delete', 'hard-delete', 'search', 'tags', 'variants']);
   assert.equal(typeof body.schemaVersion, 'number');
   assert.equal(typeof body.serviceCore, 'string');
 });

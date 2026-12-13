@@ -20,8 +20,13 @@ media_stored_bytes 9184373122
 media_uploads_total 41
 media_downloads_total 90211
 media_downloaded_bytes_total 11223344556
+media_chunked_uploads 2
+media_outbox{state="pending"} 0
+media_outbox{state="dead"} 0
 media_process_uptime_seconds 86400
 ```
+
+`media_chunked_uploads` counts open (not completed, not expired) chunked sessions; `media_outbox` appears only with `WEBHOOK_OUT_URL` set.
 
 `media_files - media_blobs` is how many uploads were deduplicated.
 
@@ -38,6 +43,7 @@ Required: `MEDIA_API_KEYS`, `PUBLIC_BASE_URL`, `SIGNING_SECRET`. Full list: [.en
 ```
 DATA_DIR/
   tmp/                   in-flight uploads (wiped on start)
+  uploads/<token hash>/  chunks of resumable sessions (kept across restarts, removed on complete, abort or expiry)
   objects/ab/cd/<sha256> originals
   variants/<sha256>/     thumb.webp, medium.webp, …
 ```

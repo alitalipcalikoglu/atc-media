@@ -20,6 +20,10 @@ export class MediaError extends Error {
     STORAGE_FULL: 507,
     INFECTED: 422,
     SCAN_UNAVAILABLE: 503,
+    NOT_CHUNKED: 400,
+    CHUNK_SIZE_MISMATCH: 400,
+    CHUNK_CHECKSUM_MISMATCH: 400,
+    UPLOAD_INCOMPLETE: 409,
   };
 
   /**

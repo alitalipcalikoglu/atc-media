@@ -65,5 +65,48 @@ export class Database extends CoreDatabase {
     );
     CREATE INDEX quarantine_created ON quarantine (created_at DESC);
     `,
+    `
+    -- Search, tags, chunked uploads and file events.
+    -- name_norm: the lower-cased name, filled for every existing row and kept in step by FileStore;
+    -- GET /v1/files?q= matches against it so the search is case-insensitive.
+    ALTER TABLE files ADD COLUMN name_norm TEXT;
+    UPDATE files SET name_norm = lower(name);
+    CREATE INDEX files_name_norm ON files (name_norm);
+    CREATE INDEX blobs_mime ON blobs (mime);
+
+    CREATE TABLE file_tags (
+      file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+      tag     TEXT NOT NULL,
+      PRIMARY KEY (file_id, tag)
+    );
+    CREATE INDEX file_tags_tag ON file_tags (tag, file_id);
+
+    -- A ticket with total_bytes is a chunked, resumable upload session: the browser PUTs
+    -- chunk_size pieces to /v1/uploads/:token/chunks/:index and completes it in one call.
+    ALTER TABLE upload_tickets ADD COLUMN total_bytes INTEGER;
+    ALTER TABLE upload_tickets ADD COLUMN chunk_size INTEGER;
+    ALTER TABLE upload_tickets ADD COLUMN tags TEXT;
+    CREATE TABLE upload_chunks (
+      token_hash TEXT NOT NULL REFERENCES upload_tickets(token_hash) ON DELETE CASCADE,
+      idx        INTEGER NOT NULL,
+      size       INTEGER NOT NULL,
+      sha256     TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (token_hash, idx)
+    );
+
+    -- File events for atc-webhook-out, written in the same transaction as the change they report.
+    CREATE TABLE outbox (
+      seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+      type       TEXT NOT NULL,
+      data       TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      next_at    INTEGER NOT NULL,
+      attempts   INTEGER NOT NULL DEFAULT 0,
+      sent_at    INTEGER,
+      last_error TEXT
+    );
+    CREATE INDEX outbox_due ON outbox (sent_at, next_at);
+    `,
   ];
 }

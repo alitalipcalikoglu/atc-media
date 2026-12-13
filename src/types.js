@@ -49,6 +49,9 @@
  * @property {boolean} scanFailOpen     Accept uploads when clamd cannot be reached (default: refuse with 503).
  * @property {number} quarantineDays    Infected uploads are kept this long, then purged.
  * @property {string[]} adminKeys       Key ids with the `admin` role (by role or `ADMIN_KEYS`): they see and manage every key's files and the quarantine.
+ * @property {number} maxChunkBytes      Largest chunk of a chunked upload (`MAX_CHUNK_BYTES`).
+ * @property {number} uploadTtlMinutes   How long a chunked upload session stays open (`UPLOAD_TTL_MINUTES`).
+ * @property {{ url: string, apiKey: string, timeoutMs: number }|null} webhookOut  atc-webhook-out for file events; null = no events.
  * @property {number} signedUrlTtlSec
  * @property {number} uploadTicketTtlSec
  * @property {number} deleteGraceDays
@@ -82,9 +85,10 @@
  * @property {Visibility} visibility
  * @property {number} created_at
  * @property {number|null} deleted_at
+ * @property {string} [name_norm]   Lower-cased name, the column `q=` searches.
  */
 
-/** Joined file + blob row returned by FileStore reads. @typedef {FileRow & Omit<BlobRow, 'created_at'>} FileRecord */
+/** Joined file + blob row returned by FileStore reads; `tags_json` is the sorted JSON array of the file's tags. @typedef {FileRow & Omit<BlobRow, 'created_at'> & { tags_json: string }} FileRecord */
 
 /**
  * @typedef {object} TicketRow
@@ -98,6 +102,29 @@
  * @property {number|null} used_at
  * @property {string|null} file_id
  * @property {number} created_at
+ * @property {number|null} total_bytes  Set for a chunked session: the exact size the assembled file must have.
+ * @property {number|null} chunk_size   Every chunk but the last is exactly this long.
+ * @property {string|null} tags         JSON array of tags for the eventual file, or null.
+ */
+
+/**
+ * @typedef {object} ChunkRow
+ * @property {number} idx
+ * @property {number} size
+ * @property {string} sha256
+ * @property {number} created_at
+ */
+
+/**
+ * @typedef {object} OutboxRow
+ * @property {number} seq
+ * @property {string} type
+ * @property {string} data
+ * @property {number} created_at
+ * @property {number} next_at
+ * @property {number} attempts
+ * @property {number|null} sent_at
+ * @property {string|null} last_error
  */
 
 /** @typedef {import('fastify').FastifyBaseLogger} Logger */

@@ -72,6 +72,51 @@ test('FileStore: finalizeOrphanBlobs is idempotent and picks up a mark left by a
   assert.deepEqual(files.finalizeOrphanBlobs(), [], 'already gone: calling again is a safe no-op');
 });
 
+test('FileStore: tags are stored sorted, replaced as a set, searchable, and removed with the file; name_norm follows renames', () => {
+  const files = new FileStore(testDb());
+  const f = files.createFile({ apiKeyId: 'k', blob: blob(SHA_A), name: 'Quarterly Report.pdf', visibility: 'private', tags: ['q1', 'finance'] }, 1000);
+  assert.deepEqual(JSON.parse(f.tags_json), ['finance', 'q1']);
+  assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, tag: 'q1' }).map((x) => x.id), [f.id]);
+  assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'report' }).map((x) => x.id), [f.id]);
+  assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'report', tag: 'nope' }), []);
+  assert.deepEqual(files.list({ apiKeyId: null, limit: 10, mime: 'image/png', sha256: SHA_A }).map((x) => x.id), [f.id]);
+  assert.equal(files.update(f.id, 'k', { tags: ['archive'], name: 'Old Report.pdf' }), true);
+  assert.deepEqual(JSON.parse(files.byId(f.id)?.tags_json ?? ''), ['archive']);
+  assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'old rep' }).length, 1);
+  assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'quarterly' }), []);
+  assert.equal(files.update(f.id, 'other', { tags: ['x'] }), false, 'owner scoped');
+  assert.deepEqual(JSON.parse(files.byId(f.id)?.tags_json ?? ''), ['archive']);
+  assert.equal(files.hardDelete(f.id, 2000)?.id, f.id);
+  assert.equal(files.byId(f.id), undefined);
+  assert.equal(files.hardDelete(f.id), undefined);
+  assert.equal(Number(/** @type {any} */ (files.db.prepare('SELECT COUNT(*) AS n FROM file_tags').get()).n), 0, 'no orphan tag rows');
+  files.markOrphanBlobs(SHA_A);
+  assert.deepEqual(files.finalizeOrphanBlobs(SHA_A), [SHA_A], 'the scoped two-phase protocol frees the blob');
+});
+
+test('TicketStore: a chunked session stores its plan and chunks, lists expired sessions, and drops chunk rows with the ticket', () => {
+  const tickets = new TicketStore(testDb());
+  const { token } = tickets.create({ apiKeyId: 'k', visibility: 'private', maxBytes: 300, allowedTypes: null, name: 'big.bin', ttlMs: 1000, totalBytes: 300, chunkSize: 100, tags: ['t'] }, 0);
+  const hash = TicketStore.hash(token);
+  const live = tickets.live(token, 10);
+  assert.deepEqual([live?.total_bytes, live?.chunk_size, live?.tags], [300, 100, '["t"]']);
+  assert.equal(tickets.live(token, 1000), undefined, 'expired at boundary');
+  tickets.chunkReceived(hash, { idx: 2, size: 100, sha256: 'c'.repeat(64) }, 5);
+  tickets.chunkReceived(hash, { idx: 0, size: 100, sha256: 'a'.repeat(64) }, 6);
+  tickets.chunkReceived(hash, { idx: 0, size: 100, sha256: 'b'.repeat(64) }, 7);
+  assert.deepEqual(tickets.chunks(hash).map((c) => [c.idx, c.sha256[0]]), [[0, 'b'], [2, 'c']], 'ordered by index, a re-sent index replaced');
+  assert.equal(tickets.openChunked(10), 1);
+  assert.deepEqual(tickets.expiredChunked(999), []);
+  assert.deepEqual(tickets.expiredChunked(1001), [hash]);
+  assert.equal(tickets.purge(1001), 1);
+  assert.deepEqual(tickets.chunks(hash), [], 'chunk rows went with the ticket');
+  const again = tickets.create({ apiKeyId: 'k', visibility: 'private', maxBytes: 300, allowedTypes: null, name: null, ttlMs: 1000, totalBytes: 300, chunkSize: 100 }, 0);
+  tickets.chunkReceived(TicketStore.hash(again.token), { idx: 0, size: 100, sha256: 'a'.repeat(64) }, 1);
+  assert.equal(tickets.remove(TicketStore.hash(again.token)), true, 'abort');
+  assert.equal(tickets.live(again.token, 1), undefined);
+  assert.equal(tickets.openChunked(1), 0);
+});
+
 test('TicketStore claims once, can release on failure and purges expired', () => {
   const tickets = new TicketStore(testDb());
   const { token, expiresAt } = tickets.create({ apiKeyId: 'k', visibility: 'private', maxBytes: 100, allowedTypes: ['image/png'], name: null, ttlMs: 1000 }, 0);

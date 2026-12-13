@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
+import { Readable, Transform } from 'node:stream';
 import { link, lstat, mkdir, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { Transform } from 'node:stream';
 import { Storage, UploadError } from './storage.js';
 import { TypeSniffer } from './type-sniffer.js';
 
@@ -19,6 +19,8 @@ const VARIANT_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const TEMP_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** A trash entry's own filename shape — kept beside {@link TOKEN_RE} so the two patterns can't drift. */
+const UPLOAD_ID_RE = /^[0-9a-f]{64}$/;
+const CHUNK_INDEX_RE = /^\d{1,5}$/;
 const TRASH_ENTRY_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(object|variants)$/;
 
 /**
@@ -29,6 +31,7 @@ const TRASH_ENTRY_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
  *   <dataDir>/tmp/<uuid>                incoming uploads and scratch content
  *   <dataDir>/objects/ab/cd/<sha256>    immutable originals
  *   <dataDir>/variants/<sha256>/<name>.webp   derived images
+ *   <dataDir>/uploads/<token sha256>/<index>  chunks of a resumable upload, until it completes or expires
  *
  * Every key field (`sha256`, variant `name`, temp `id`) is validated against a strict allowlist
  * before it ever reaches a path — the same boundary the pre-abstraction version enforced, just
@@ -39,6 +42,9 @@ const TRASH_ENTRY_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
  * @extends {Storage}
  */
 export class LocalStorage extends Storage {
+  /** How far past its limit an oversized chunk is still read (and discarded) so the client gets an answer. */
+  static OVERSHOOT_BYTES = 1024 * 1024;
+
   /** @param {string} dataDir */
   constructor(dataDir) {
     super();
@@ -50,7 +56,8 @@ export class LocalStorage extends Storage {
    * once at process start, never from a readiness probe: it deletes in-flight upload files.
    */
   async prepare() {
-    await Promise.all(['tmp', 'objects', 'variants', 'trash', 'quarantine'].map((d) => mkdir(join(this.dataDir, d), { recursive: true })));
+    await Promise.all(['tmp', 'objects', 'variants', 'trash', 'quarantine', 'uploads'].map((d) => mkdir(join(this.dataDir, d), { recursive: true })));
+    // `uploads/` is deliberately kept: chunked sessions resume across restarts; maintenance removes expired ones.
     await rm(join(this.dataDir, 'tmp'), { recursive: true, force: true });
     await mkdir(join(this.dataDir, 'tmp'), { recursive: true });
     return this;
@@ -61,7 +68,7 @@ export class LocalStorage extends Storage {
    * call on every `/ready` poll; never touches `tmp` contents.
    */
   async check() {
-    await Promise.all(['tmp', 'objects', 'variants', 'trash'].map((d) => mkdir(join(this.dataDir, d), { recursive: true })));
+    await Promise.all(['tmp', 'objects', 'variants', 'trash', 'uploads'].map((d) => mkdir(join(this.dataDir, d), { recursive: true })));
     return this;
   }
 
@@ -318,6 +325,63 @@ export class LocalStorage extends Storage {
       }
     }
     return { reconciled, skipped, errors };
+  }
+
+  /** @param {string} uploadId @param {number} index @param {NodeJS.ReadableStream} source @param {{ maxBytes: number }} o */
+  async writeChunk(uploadId, index, source, { maxBytes }) {
+    const dir = this.#chunkDir(uploadId);
+    const final = this.#chunkPath(uploadId, index);
+    const part = `${final}.${randomUUID()}.part`;
+    await mkdir(dir, { recursive: true });
+    const hash = createHash('sha256');
+    let size = 0;
+    // A chunk is small and its exact size is known to the client, so an oversized one is answered
+    // with a clean 400 instead of a cut connection: the excess is drained (never written) up to
+    // OVERSHOOT_BYTES, beyond which the stream is destroyed like a runaway direct upload.
+    const meter = new Transform({
+      transform(chunk, _enc, cb) {
+        size += chunk.length;
+        if (size > maxBytes) return size > maxBytes + LocalStorage.OVERSHOOT_BYTES ? cb(new UploadError('TOO_LARGE', `chunk exceeds ${maxBytes} bytes`)) : cb();
+        hash.update(chunk);
+        cb(null, chunk);
+      },
+    });
+    try {
+      await pipeline(source, meter, createWriteStream(part, { flags: 'wx', mode: 0o600 }));
+      if (size > maxBytes) throw new UploadError('TOO_LARGE', `chunk exceeds ${maxBytes} bytes`);
+      if (size === 0) throw new UploadError('EMPTY', 'chunk is empty');
+      await rename(part, final);
+    } catch (err) {
+      await unlink(part).catch(() => {});
+      if (err instanceof UploadError) throw err;
+      throw new UploadError('STREAM_ERROR', `upload interrupted: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return { size, sha256: hash.digest('hex') };
+  }
+
+  /** @param {string} uploadId @param {number} count */
+  assembleChunks(uploadId, count) {
+    const paths = Array.from({ length: count }, (_, i) => this.#chunkPath(uploadId, i));
+    return Readable.from((async function* () {
+      for (const p of paths) yield* createReadStream(p);
+    })());
+  }
+
+  /** @param {string} uploadId */
+  async discardChunks(uploadId) {
+    await rm(this.#chunkDir(uploadId), { recursive: true, force: true });
+  }
+
+  /** @param {string} uploadId */
+  #chunkDir(uploadId) {
+    if (!UPLOAD_ID_RE.test(uploadId)) throw new Error('invalid upload id');
+    return join(this.dataDir, 'uploads', uploadId);
+  }
+
+  /** @param {string} uploadId @param {number} index */
+  #chunkPath(uploadId, index) {
+    if (!Number.isInteger(index) || index < 0 || !CHUNK_INDEX_RE.test(String(index))) throw new Error('invalid chunk index');
+    return join(this.#chunkDir(uploadId), String(index));
   }
 
   /**

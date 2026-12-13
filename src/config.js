@@ -85,6 +85,9 @@ export class Config {
     this.scanFailOpen = v.scanFailOpen;
     this.quarantineDays = v.quarantineDays;
     this.adminKeys = v.adminKeys;
+    this.maxChunkBytes = v.maxChunkBytes;
+    this.uploadTtlMinutes = v.uploadTtlMinutes;
+    this.webhookOut = v.webhookOut;
     Object.freeze(this);
   }
 
@@ -92,16 +95,18 @@ export class Config {
   static SHUTDOWN_MARGIN_MS = 5_000;
   /** Default clamd timeout, used in the shutdown budget when no scanner is configured so the budget does not shrink when one is added. */
   static DEFAULT_CLAMD_TIMEOUT_MS = 30_000;
+  /** Default atc-webhook-out timeout, in the budget even without `WEBHOOK_OUT_URL` for the same reason. */
+  static DEFAULT_WEBHOOK_TIMEOUT_MS = 10_000;
 
   /**
    * Force-exit budget of a graceful shutdown: the longest server-bounded step of an upload (the virus
-   * scan, `CLAMD_TIMEOUT_MS`) plus the longest wait of a download (`VARIANT_WAIT_TIMEOUT_MS`) plus the
-   * audit drain budget plus a margin. Streams themselves have no server-side timeout by design (large
+   * scan, `CLAMD_TIMEOUT_MS`) plus the longest wait of a download (`VARIANT_WAIT_TIMEOUT_MS`) plus one
+   * in-flight event delivery (`WEBHOOK_OUT_TIMEOUT_MS`) plus the audit drain budget plus a margin. Streams themselves have no server-side timeout by design (large
    * uploads on slow links); one still open when the budget is spent is cut by the force-exit, and the
    * upload is retried by the client. PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it.
    */
   get forceExitMs() {
-    return (this.clamd?.timeoutMs ?? Config.DEFAULT_CLAMD_TIMEOUT_MS) + this.variantWaitTimeoutMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS;
+    return (this.clamd?.timeoutMs ?? Config.DEFAULT_CLAMD_TIMEOUT_MS) + this.variantWaitTimeoutMs + (this.webhookOut?.timeoutMs ?? Config.DEFAULT_WEBHOOK_TIMEOUT_MS) + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS;
   }
 
   /**
@@ -196,7 +201,25 @@ export class Config {
       scanFailOpen: r.boolean('SCAN_FAIL_OPEN', false),
       quarantineDays: r.integer('QUARANTINE_DAYS', 30, { min: 1, max: 3650 }),
       adminKeys,
+      maxChunkBytes: r.integer('MAX_CHUNK_BYTES', 8 * 1024 * 1024, { min: 64 * 1024, max: 1024 * 1024 * 1024 }),
+      uploadTtlMinutes: r.integer('UPLOAD_TTL_MINUTES', 60, { min: 1, max: 1440 }),
+      webhookOut: Config.#parseWebhookOut(r),
     });
+  }
+
+  /**
+   * atc-webhook-out for file events: `WEBHOOK_OUT_URL` (https only, see EnvReader#url) and
+   * `WEBHOOK_OUT_API_KEY` together, or neither for no events.
+   * @param {EnvReader} r
+   * @returns {{ url: string, apiKey: string, timeoutMs: number }|null}
+   */
+  static #parseWebhookOut(r) {
+    const url = r.url('WEBHOOK_OUT_URL');
+    const apiKey = r.optional('WEBHOOK_OUT_API_KEY');
+    if (!url && !apiKey) return null;
+    if (!url || !apiKey) throw new ConfigError('WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY must be set together');
+    if (apiKey.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`WEBHOOK_OUT_API_KEY must be at least ${Config.MIN_SECRET_LENGTH} characters`);
+    return { url, apiKey, timeoutMs: r.integer('WEBHOOK_OUT_TIMEOUT_MS', Config.DEFAULT_WEBHOOK_TIMEOUT_MS, { min: 500, max: 30_000 }) };
   }
 
   /**

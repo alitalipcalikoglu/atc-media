@@ -249,6 +249,38 @@ function contract(name, makeBackend) {
       }
     } finally { cleanup(); }
   });
+
+  test(`${name}: chunked sessions — writeChunk hashes and caps each piece, a re-sent index replaces the earlier chunk, assembleChunks streams them in order, discardChunks removes the session`, async () => {
+    const { storage, cleanup } = makeBackend();
+    try {
+      await storage.prepare();
+      const id = 'c3'.repeat(32);
+      const a = await storage.writeChunk(id, 0, streamOf('hello '), { maxBytes: 10 });
+      assert.deepEqual([a.size, a.sha256.length], [6, 64]);
+      await storage.writeChunk(id, 1, streamOf('WRONG'), { maxBytes: 10 });
+      await storage.writeChunk(id, 1, streamOf('world'), { maxBytes: 10 });
+      assert.equal((await streamToBuffer(await storage.assembleChunks(id, 2))).toString(), 'hello world', 'in index order, the re-sent chunk replaced the first version');
+      await assert.rejects(storage.writeChunk(id, 2, streamOf('x'.repeat(11)), { maxBytes: 10 }), (/** @type {any} */ e) => e.code === 'TOO_LARGE');
+      await assert.rejects(storage.writeChunk(id, 2, streamOf(''), { maxBytes: 10 }), (/** @type {any} */ e) => e.code === 'EMPTY');
+      await assert.rejects(streamToBuffer(await storage.assembleChunks(id, 3)), 'a missing chunk fails the assembled stream');
+      await storage.discardChunks(id);
+      await assert.rejects(streamToBuffer(await storage.assembleChunks(id, 2)), 'discarded');
+      await storage.discardChunks(id); // again: a no-op
+      await storage.discardChunks('d4'.repeat(32)); // never existed: a no-op
+    } finally { cleanup(); }
+  });
+
+  test(`${name}: chunk keys are allow-listed — a malformed upload id or index never reaches the file system`, async () => {
+    const { storage, cleanup } = makeBackend();
+    try {
+      await storage.prepare();
+      for (const bad of ['../../etc', 'x'.repeat(64), '', 'C3'.repeat(32)]) {
+        await assert.rejects(storage.writeChunk(bad, 0, streamOf('x'), { maxBytes: 10 }), `upload id ${JSON.stringify(bad)} must be rejected`);
+        await assert.rejects(storage.discardChunks(bad), `upload id ${JSON.stringify(bad)} must be rejected`);
+      }
+      for (const bad of [-1, 1.5, 100_000, Number.NaN]) await assert.rejects(storage.writeChunk('c3'.repeat(32), bad, streamOf('x'), { maxBytes: 10 }), `index ${bad} must be rejected`);
+    } finally { cleanup(); }
+  });
 }
 
 contract('LocalStorage', () => {
