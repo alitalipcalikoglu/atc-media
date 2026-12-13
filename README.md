@@ -115,6 +115,7 @@ Required: `MEDIA_API_KEYS`, `PUBLIC_BASE_URL`, `SIGNING_SECRET`. `PUBLIC_BASE_UR
 - `STORAGE_DRIVER` (default `local`) — which `Storage` backend to use. `local` (`LocalStorage`) is the only value that exists today; anything else fails startup immediately with a `ConfigError`, never a silent fallback. See "Code layout" for the `Storage` interface itself.
 - `MAX_CONCURRENT_VARIANTS` (default `4`) and `VARIANT_WAIT_TIMEOUT_MS` (default `30000`) — bound CPU-heavy on-demand variant generation; see "Scaling model" below for the exact semantics.
 - `CLAMD_HOST`, `CLAMD_PORT` (default `3310`), `CLAMD_TIMEOUT_MS` (default `30000`), `SCAN_FAIL_OPEN` (default `false`), `QUARANTINE_DAYS` (default `30`) — the optional virus scan; see "Model".
+- `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) — the shutdown budget for delivering the audit backlog. The force-exit budget is `CLAMD_TIMEOUT_MS` + `VARIANT_WAIT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (70 000 ms by default); PM2's `kill_timeout` (75 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
 - `ADMIN_KEYS` — comma-separated key ids from `MEDIA_API_KEYS` that get the `admin` role (same as `:admin` on the entry) with access to every key's files and the quarantine; an unknown id fails startup.
 - `TRASH_GRACE_MS` (default `3600000`, one hour) and `TRASH_MAX_ENTRIES` (default `1000`) — trash reconciliation's age threshold and per-run cap; see "Maintenance" below.
 

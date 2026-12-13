@@ -45,9 +45,17 @@ cause is logged, never returned, since the route needs no credentials.
 
 ## Graceful shutdown
 
-SIGTERM/SIGINT → `app.close()` (in-flight uploads/downloads finish streaming) → flush the audit
-forwarder → stop maintenance → close the database → exit. Force-exit 60 s; PM2 `kill_timeout`
-65 000 ms (the longest of any service, to cover a large in-flight upload/download).
+SIGTERM/SIGINT → `app.close()` (in-flight uploads/downloads finish streaming) → stop maintenance →
+`audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered audit events with backoff
+until the buffer is empty or the budget is spent) → `audit.close()` (one last request per pending
+batch, no backoff; what still fails is lost and logged once) → close the database → exit 0. The
+force-exit budget is derived, not fixed: `Config.forceExitMs` = `CLAMD_TIMEOUT_MS` (30 000, the
+longest server-bounded step of an upload) + `VARIANT_WAIT_TIMEOUT_MS` (30 000, the longest wait of a
+download) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin = 70 000 ms by default; PM2 `kill_timeout` is
+75 000 ms and must stay above it (`test/shutdown.test.js` checks the default). Streams have no
+server-side timeout by design (large uploads on slow links): one still open when the budget is spent
+is cut by the force-exit and the client retries. An unhandled rejection runs the same steps and
+exits 1.
 
 ## Resource limits
 

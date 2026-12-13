@@ -53,6 +53,7 @@ export class Config {
     this.trustProxy = v.trustProxy;
     this.tls = v.tls;
     this.audit = v.audit;
+    this.auditDrainMs = v.auditDrainMs;
     this.dbPath = v.dbPath;
     this.dbBackupDir = v.dbBackupDir;
     this.dataDir = v.dataDir;
@@ -85,6 +86,22 @@ export class Config {
     this.quarantineDays = v.quarantineDays;
     this.adminKeys = v.adminKeys;
     Object.freeze(this);
+  }
+
+  /** Room for the close calls (server, maintenance, database) after the longest operation and the audit drain. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
+  /** Default clamd timeout, used in the shutdown budget when no scanner is configured so the budget does not shrink when one is added. */
+  static DEFAULT_CLAMD_TIMEOUT_MS = 30_000;
+
+  /**
+   * Force-exit budget of a graceful shutdown: the longest server-bounded step of an upload (the virus
+   * scan, `CLAMD_TIMEOUT_MS`) plus the longest wait of a download (`VARIANT_WAIT_TIMEOUT_MS`) plus the
+   * audit drain budget plus a margin. Streams themselves have no server-side timeout by design (large
+   * uploads on slow links); one still open when the budget is spent is cut by the force-exit, and the
+   * upload is retried by the client. PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it.
+   */
+  get forceExitMs() {
+    return (this.clamd?.timeoutMs ?? Config.DEFAULT_CLAMD_TIMEOUT_MS) + this.variantWaitTimeoutMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS;
   }
 
   /**
@@ -143,6 +160,7 @@ export class Config {
       trustProxy: r.boolean('TRUST_PROXY', false),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       dbPath: r.optional('DB_PATH') || './data/media.db',
       dbBackupDir: r.optional('DB_BACKUP_DIR') || undefined,
       dataDir: r.optional('DATA_DIR') || './data/files',
