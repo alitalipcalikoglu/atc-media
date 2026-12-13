@@ -25,7 +25,7 @@ test('rejects malformed values', () => {
   for (const o of bad) assert.throws(() => Config.fromEnv({ ...fullEnv(), ...o }), ConfigError, JSON.stringify(o));
   assert.deepEqual(VariantPreset.parse('hero:1200x600:inside'), { name: 'hero', width: 1200, height: 600, fit: 'inside' });
   assert.deepEqual(testConfig({ CORS_ORIGINS: 'https://app.test.local, *' }).corsOrigins, ['https://app.test.local', '*']);
-  assert.deepEqual(testConfig({ ALLOWED_TYPES: '' }).allowedTypes, [], 'explicit empty list allowed (no uploads)');
+  assert.deepEqual(testConfig({ ALLOWED_TYPES: '' }).allowedTypes, Config.DEFAULT_TYPES.split(','), 'an empty value takes the default list');
 });
 
 test('Stage 8: STORAGE_DRIVER — only "local" is valid, unknown fails fast at startup', () => {
