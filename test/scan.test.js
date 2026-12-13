@@ -13,6 +13,8 @@ const EICAR = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$
 class FakeClamd {
   constructor() {
     this.down = false;
+    /** When set, INSTREAM answers clamd's size refusal instead of a verdict. */
+    this.sizeLimit = false;
     this.server = createServer((socket) => {
       /** @type {Buffer} */ let buf = Buffer.alloc(0);
       socket.on('data', (d) => {
@@ -25,6 +27,7 @@ class FakeClamd {
         while (off + 4 <= buf.length) {
           const n = buf.readUInt32BE(off);
           if (n === 0) {
+            if (this.sizeLimit) { socket.end('INSTREAM size limit exceeded. ERROR\0'); return; }
             const body = Buffer.concat(parts).toString('latin1');
             socket.end(body.includes('EICAR-STANDARD') ? 'stream: Eicar-Test-Signature FOUND\0' : 'stream: OK\0');
             return;
@@ -130,4 +133,15 @@ test('admin keys see every owner, filter by owner, and manage other keys\' files
   // The other way round stays closed.
   const mine = await app.inject({ method: 'PUT', url: '/v1/files?name=q.png', headers: { ...admin, 'content-type': 'image/png' }, payload: png });
   assert.equal((await app.inject({ url: `/v1/files/${mine.json().file.id}`, headers: user })).statusCode, 404);
+});
+
+test('clamd refusing the stream for its size is 413 SCAN_SIZE_LIMIT, not an outage', async () => {
+  clamd.sizeLimit = true;
+  try {
+    const res = await app.inject({ method: 'PUT', url: '/v1/files?name=big.csv', headers: { ...user, 'content-type': 'text/csv' }, payload: 'x'.repeat(100) });
+    assert.equal(res.statusCode, 413, res.body);
+    assert.equal(res.json().error.code, 'SCAN_SIZE_LIMIT');
+    assert.match(res.json().error.message, /StreamMaxLength/);
+    assert.equal(t.files.list({ apiKeyId: 'other', limit: 50 }).some((f) => f.name === 'big.csv'), false);
+  } finally { clamd.sizeLimit = false; }
 });

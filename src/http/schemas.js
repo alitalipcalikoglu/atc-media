@@ -21,11 +21,11 @@ export class Schemas {
   };
   static listQuery = {
     type: 'object', additionalProperties: false,
-    properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 128 }, owner: { type: 'string', pattern: '^[A-Za-z0-9_.-]{1,64}$' } },
+    properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 128 }, owner: { type: 'string', pattern: '^[A-Za-z0-9_.-]{1,64}$' }, deleted: { type: 'string', enum: ['true', 'false'] } },
   };
   static quarantineParams = { type: 'object', properties: { id: { type: 'string', pattern: Ids.pattern('qua') } }, required: ['id'] };
   static quarantineQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', maxLength: 128 } } };
-  static signQuery = { type: 'object', additionalProperties: false, properties: { ttl: { type: 'string', pattern: '^\\d{1,7}$' } } };
+  static signQuery = { type: 'object', additionalProperties: false, properties: { ttl: { type: 'string', pattern: '^[1-9]\\d{0,6}$' } } };
 
   static ticketBody = {
     type: 'object', additionalProperties: false,

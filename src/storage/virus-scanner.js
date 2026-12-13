@@ -19,7 +19,7 @@ export class VirusScanner {
   /**
    * Scan a local file.
    * @param {string} path
-   * @returns {Promise<{ clean: true } | { clean: false, signature: string }>}  Rejects when clamd cannot be asked.
+   * @returns {Promise<{ clean: true } | { clean: false, signature: string }>}  Rejects when clamd cannot be asked; the error carries `sizeLimit: true` when clamd refused the stream for its size (StreamMaxLength).
    */
   scan(path) {
     return new Promise((resolve, reject) => {
@@ -39,6 +39,7 @@ export class VirusScanner {
         const line = answer.replace(/\0/g, '').trim();
         if (/^stream: OK$/.test(line)) done(null, { clean: true });
         else if (/ FOUND$/.test(line)) done(null, { clean: false, signature: line.replace(/^stream: /, '').replace(/ FOUND$/, '').slice(0, 200) });
+        else if (/size limit exceeded/i.test(line)) done(Object.assign(new Error(`clamd: ${line.slice(0, 200)}`), { sizeLimit: true }), null);
         else done(new Error(`clamd: ${line.slice(0, 200) || 'empty answer'}`), null);
       });
       socket.once('connect', () => {

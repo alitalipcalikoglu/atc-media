@@ -163,7 +163,12 @@ export class MediaService {
           verdict = await this.scanner.scan(path);
         } catch (err) {
           this.log.error({ err: err instanceof Error ? err.message : String(err) }, 'virus scan unavailable');
-          if (!this.options.scanFailOpen) throw new MediaError('SCAN_UNAVAILABLE', 'the virus scanner cannot be reached; try again later');
+          if (this.options.scanFailOpen) { /* accepted unscanned, by configuration */ } else if (/** @type {{ sizeLimit?: boolean }} */ (err)?.sizeLimit) {
+            // Not an outage: clamd refuses streams over its StreamMaxLength. Retrying cannot help; the operator must raise the limit.
+            throw new MediaError('SCAN_SIZE_LIMIT', `the upload (${size} bytes) is larger than the virus scanner accepts; raise clamd's StreamMaxLength (and MaxFileSize/MaxScanSize) above the largest allowed upload`, { size });
+          } else {
+            throw new MediaError('SCAN_UNAVAILABLE', 'the virus scanner cannot be reached; try again later');
+          }
         }
         if (verdict && !verdict.clean) {
           const id = Ids.create('qua', this.now());
@@ -243,6 +248,12 @@ export class MediaService {
     const allowedTypes = t.allowedTypes ?? this.options.allowedTypes;
     const unknown = allowedTypes.filter((x) => !this.options.allowedTypes.includes(x));
     if (unknown.length) throw new MediaError('INVALID_ARGUMENT', `types not allowed by this service: ${unknown.join(', ')}`);
+    // A key whose quota is used up gets no ticket: the browser would otherwise upload the whole file to a 507.
+    const quota = this.quotaFor(t.apiKeyId);
+    if (quota !== null) {
+      const used = this.files.usedBytes(t.apiKeyId);
+      if (used >= quota) throw new MediaError('QUOTA_EXCEEDED', `storage quota of ${quota} bytes is used up`, { quotaBytes: quota, usedBytes: used });
+    }
     const { token, expiresAt } = this.tickets.create({
       apiKeyId: t.apiKeyId, visibility: t.visibility ?? 'private', maxBytes, allowedTypes: t.allowedTypes ?? null, name: t.name ?? null,
       ttlMs: this.options.uploadTicketTtlSec * 1000,
@@ -292,7 +303,7 @@ export class MediaService {
 
   /**
    * @param {string|null} apiKeyId  null = every key's files (admin keys).
-   * @param {{ limit: number, before?: { createdAt: number, id: string } }} q
+   * @param {{ limit: number, before?: { createdAt: number, id: string }, deleted?: boolean }} q  `deleted`: the trash instead of the live files.
    */
   list(apiKeyId, q) {
     return this.files.list({ apiKeyId, ...q });

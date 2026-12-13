@@ -77,6 +77,6 @@ Default (`SCAN_FAIL_OPEN=false`): uploads are refused with `503 SCAN_UNAVAILABLE
 
 ## Pitfalls
 
-- clamd's `StreamMaxLength` (default 25 MB) must be at least `MAX_UPLOAD_BYTES` and every `KEY_MAX_UPLOAD_BYTES`; otherwise clamd answers with a size error and the upload is refused as `SCAN_UNAVAILABLE`.
+- clamd's `StreamMaxLength` (default 25 MB) must be at least `MAX_UPLOAD_BYTES` and every `KEY_MAX_UPLOAD_BYTES`; otherwise clamd answers with a size error and the upload is refused as `413 SCAN_SIZE_LIMIT` (not an outage: retrying cannot help). clamd has no command that reports the limit, so it cannot be checked at startup; the backup key's 1 GiB uploads need `StreamMaxLength 1100M` (and `MaxFileSize`/`MaxScanSize` to match) or `SCAN_FAIL_OPEN=true`.
 - The scan runs on the stored temp file, after type sniffing: a file of a type outside `ALLOWED_TYPES` is rejected with `415` before it is scanned.
 - Files uploaded before the scan was turned on are not rescanned.

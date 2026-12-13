@@ -35,7 +35,7 @@ curl -s -X POST "$MEDIA/v1/files/9c1e…/urls?ttl=120" -H "Authorization: Bearer
 { "urls": { "original": { "url": "https://media.example.com/files/9c1e…/original?exp=1758000628&sig=…", "expiresAt": "2026-09-16T04:10:28.000Z" } } }
 ```
 
-`ttl` is in seconds, max 604800 (7 days). For images every variant gets its own signature; a signature is bound to `id + variant + exp`, so `…/thumb?sig=<original's sig>` is refused.
+`ttl` is in seconds, 1 to 604800 (7 days); `0` is refused. For images every variant gets its own signature; a signature is bound to `id + variant + exp`, so `…/thumb?sig=<original's sig>` is refused.
 
 ## 4. Caching
 
@@ -47,7 +47,7 @@ Private responses carry `cache-control: private, max-age=0, no-store`. Browsers 
 curl -s -X PATCH $MEDIA/v1/files/9c1e… -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{ "visibility": "public" }'
 ```
 
-Public → private takes effect immediately for new requests; content already cached by browsers under the old public URL stays in those caches until it expires (the URL itself does not change).
+Public → private takes effect immediately for new requests at this service; content already cached under the old public URL stays in browser caches, proxies and CDNs until it expires, and public responses carry `Cache-Control: public, max-age=31536000, immutable`, so a CDN in front may keep serving the bytes for up to a year (the URL itself does not change). Treat `public` as irreversible for anything secret: upload such a file private from the start, or purge the URL at the CDN when you flip it.
 
 ## Rotating the secret
 

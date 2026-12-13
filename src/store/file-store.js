@@ -33,6 +33,8 @@ export class FileStore {
       quarantineCount: db.prepare('SELECT COUNT(*) AS n FROM quarantine'),
       quarantineOld: db.prepare('SELECT id FROM quarantine WHERE created_at < ?'),
       fileList: db.prepare(`${FileStore.SELECT} WHERE f.api_key_id = ? AND f.deleted_at IS NULL AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?)) ORDER BY f.created_at DESC, f.id DESC LIMIT ?`),
+      fileListAllDeleted: db.prepare(`${FileStore.SELECT} WHERE f.deleted_at IS NOT NULL AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?)) ORDER BY f.created_at DESC, f.id DESC LIMIT ?`),
+      fileListDeleted: db.prepare(`${FileStore.SELECT} WHERE f.api_key_id = ? AND f.deleted_at IS NOT NULL AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?)) ORDER BY f.created_at DESC, f.id DESC LIMIT ?`),
       fileSoftDelete: db.prepare(`UPDATE files SET deleted_at = ? WHERE id = ? AND api_key_id = ? AND deleted_at IS NULL`),
       fileRestore: db.prepare(`UPDATE files SET deleted_at = NULL WHERE id = ? AND api_key_id = ? AND deleted_at IS NOT NULL`),
       fileSetVisibility: db.prepare(`UPDATE files SET visibility = ? WHERE id = ? AND api_key_id = ? AND deleted_at IS NULL`),
@@ -84,12 +86,14 @@ export class FileStore {
   }
 
   /**
-   * Live files, newest first: one owner's, or every owner's when `apiKeyId` is null.
-   * @param {{ apiKeyId: string|null, limit: number, before?: { createdAt: number, id: string } }} q
+   * Live files (or, with `deleted`, the trash: soft-deleted files not yet purged), newest first: one
+   * owner's, or every owner's when `apiKeyId` is null.
+   * @param {{ apiKeyId: string|null, limit: number, before?: { createdAt: number, id: string }, deleted?: boolean }} q
    */
-  list({ apiKeyId, limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' } }) {
-    if (apiKeyId === null) return /** @type {FileRecord[]} */ (this.stmt.fileListAll.all(before.createdAt, before.createdAt, before.id, limit));
-    return /** @type {FileRecord[]} */ (this.stmt.fileList.all(apiKeyId, before.createdAt, before.createdAt, before.id, limit));
+  list({ apiKeyId, limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' }, deleted = false }) {
+    const stmt = apiKeyId === null ? (deleted ? this.stmt.fileListAllDeleted : this.stmt.fileListAll) : (deleted ? this.stmt.fileListDeleted : this.stmt.fileList);
+    const args = apiKeyId === null ? [] : [apiKeyId];
+    return /** @type {FileRecord[]} */ (stmt.all(...args, before.createdAt, before.createdAt, before.id, limit));
   }
 
   /** @param {{ id: string, apiKeyId: string, name: string, mime: string|null, size: number, sha256: string, signature: string }} q @param {number} now */

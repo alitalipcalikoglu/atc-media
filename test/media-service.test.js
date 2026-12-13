@@ -217,6 +217,10 @@ test('storage quota: a key may own at most its quota; the upload that would cros
     await t.service.upload(streamOf(csv(3_000)), { apiKeyId: 'other', name: 'other.csv' });
     t.service.delete(one.id, 'test');
     await t.service.upload(streamOf(csv(1_100)), { apiKeyId: 'test', name: 'three.csv' });
+    assert.equal(t.service.createTicket({ apiKeyId: 'test' }).maxBytes > 0, true, 'room left: a ticket is issued');
+    await t.service.upload(streamOf(csv(4096 - t.service.usage('test').usedBytes - 5)), { apiKeyId: 'test', name: 'fill.csv' }); // exactly up to the quota (csv(n) is n + 5 bytes)
+    assert.equal(t.service.usage('test').usedBytes, 4096);
+    assert.throws(() => t.service.createTicket({ apiKeyId: 'test' }), (e) => e instanceof MediaError && e.code === 'QUOTA_EXCEEDED', 'quota used up: no ticket, so the browser does not upload into a 507');
   } finally {
     t.cleanup();
   }

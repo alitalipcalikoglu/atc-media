@@ -138,6 +138,8 @@ test('delivery: public direct, private signed, ETag, Range, HEAD, variants, secu
   assert.equal(res.statusCode, 200);
   assert.equal(Number(res.headers['content-length']), pub.size);
   assert.equal(res.rawPayload.length, 0);
+  const counted = Number(/media_downloaded_bytes_total (\d+)/.exec((await call('GET', '/metrics')).body)?.[1]);
+  assert.equal(counted, pub.size + 10 + 5, 'the counter holds bytes actually sent: one full body, two ranges; nothing for 304, 416 and HEAD');
 
   res = await app.inject(`/files/${pub.id}/thumb`);
   assert.equal(res.statusCode, 200);
@@ -196,4 +198,22 @@ test('upload tickets let a browser PUT directly, once, within constraints, with 
   assert.match(metrics.body, /media_files \d+/);
   assert.match(metrics.body, /media_uploads_total [1-9]\d*/);
   assert.match(metrics.body, /media_downloads_total [1-9]\d*/);
+});
+
+test('trash: deleted=true lists soft-deleted files with deletedAt and no urls, scoped per key; ttl=0 is refused; a bad cursor is INVALID_CURSOR', async () => {
+  const a = (await call('PUT', '/v1/files?name=keep', { payload: await testImage({ width: 20, height: 20, format: 'png' }) })).json().file;
+  const b = (await call('PUT', '/v1/files?name=bin', { payload: await testImage({ width: 30, height: 30, format: 'png' }) })).json().file;
+  assert.equal((await call('DELETE', `/v1/files/${b.id}`)).statusCode, 204);
+  const live = (await call('GET', '/v1/files?limit=100')).json().items.map((/** @type {any} */ f) => f.id);
+  assert.ok(live.includes(a.id) && !live.includes(b.id));
+  const trash = (await call('GET', '/v1/files?deleted=true&limit=100')).json();
+  const gone = trash.items.find((/** @type {any} */ f) => f.id === b.id);
+  assert.ok(gone, 'the deleted file is in the trash');
+  assert.deepEqual([typeof gone.deletedAt, gone.urls, trash.items.some((/** @type {any} */ f) => f.id === a.id)], ['string', null, false]);
+  assert.deepEqual((await app.inject({ url: '/v1/files?deleted=true', headers: { authorization: `Bearer ${OTHER_KEY}` } })).json().items.filter((/** @type {any} */ f) => f.id === b.id), [], 'another key does not see it');
+  assert.equal((await call('POST', `/v1/files/${b.id}/restore`)).statusCode, 200);
+  assert.equal((await call('GET', '/v1/files?deleted=true&limit=100')).json().items.some((/** @type {any} */ f) => f.id === b.id), false);
+  assert.equal((await call('POST', `/v1/files/${a.id}/urls?ttl=0`)).statusCode, 400);
+  assert.equal((await call('POST', `/v1/files/${a.id}/urls?ttl=1`)).statusCode, 200);
+  assert.equal((await call('GET', `/v1/files?cursor=${Buffer.from('nope').toString('base64url')}`)).json().error.code, 'INVALID_CURSOR');
 });

@@ -27,6 +27,7 @@ export class FileServer {
    * @param {string} variant
    */
   async send(request, reply, file, target, variant) {
+    // Returns the number of body bytes this response carries (0 for 304/416/HEAD, the range for 206), for the download counter.
     const etag = `"${file.sha256.slice(0, 32)}-${variant}"`;
     reply.header('etag', etag);
     reply.header('accept-ranges', 'bytes');
@@ -40,13 +41,15 @@ export class FileServer {
     if (!inline) reply.header('x-frame-options', 'DENY');
 
     if (request.headers['if-none-match']?.split(',').map((s) => s.trim()).includes(etag)) {
-      return reply.code(304).send();
+      reply.code(304).send();
+      return 0;
     }
 
     const range = FileServer.#parseRange(request.headers.range, target.size);
     if (range === 'unsatisfiable') {
       reply.header('content-range', `bytes */${target.size}`);
-      return reply.code(416).send();
+      reply.code(416).send();
+      return 0;
     }
     const start = range ? range.start : 0;
     const end = range ? range.end : target.size - 1;
@@ -60,9 +63,10 @@ export class FileServer {
       reply.hijack();
       reply.raw.writeHead(reply.statusCode, /** @type {Record<string, string>} */ (reply.getHeaders()));
       reply.raw.end();
-      return reply;
+      return 0;
     }
-    return reply.send(await this.storage.open(target.key, { start, end }));
+    reply.send(await this.storage.open(target.key, { start, end }));
+    return end - start + 1;
   }
 
   /**

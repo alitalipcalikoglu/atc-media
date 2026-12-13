@@ -44,3 +44,11 @@ After the grace period the hourly maintenance removes the row and, if no other f
 ## Dedupe awareness
 
 Two uploads of identical bytes are two files with one blob (`sha256` equal). Deleting one leaves the other intact; the bytes go only when the last reference is purged.
+
+## Browsing the trash
+
+```bash
+curl -s "$MEDIA/v1/files?deleted=true" -H "Authorization: Bearer $KEY"
+```
+
+Soft-deleted files that have not been purged yet, newest first, with `deletedAt` set and `urls` null; `POST /v1/files/:id/restore` brings one back. Admin keys see every key's trash (`owner` narrows). Deleted files are not served and do not count toward the quota.

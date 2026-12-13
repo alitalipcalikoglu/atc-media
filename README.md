@@ -44,7 +44,7 @@ npm run typecheck
 - **Images are re-encoded on upload** (`STRIP_IMAGE_METADATA=true`): EXIF, GPS and XMP are dropped, orientation is applied, the file becomes a clean encoder product. Decoding is capped at `MAX_IMAGE_PIXELS`.
 - **Storage is content-addressed.** Identical bytes are stored once; files are named references to a blob. Deleting a file is soft; bytes disappear after `DELETE_GRACE_DAYS`, when no file references the blob any more.
 - **Variants** are presets from `VARIANTS` (`thumb:200x200:cover`, `medium:800`, …), generated on first request, cached on disk, served as WebP, never enlarged.
-- **Virus scan (optional).** With `CLAMD_HOST` set, every upload (API and ticket) is streamed to a ClamAV daemon before it is stored. Malware is refused with `422 INFECTED` and the bytes move to the quarantine (`DATA_DIR/quarantine/`), never served, listed for admin keys and purged after `QUARANTINE_DAYS`. When clamd cannot be asked the upload is refused with `503 SCAN_UNAVAILABLE`, unless `SCAN_FAIL_OPEN=true`. `/ready` pings clamd.
+- **Virus scan (optional).** With `CLAMD_HOST` set, every upload (API and ticket) is streamed to a ClamAV daemon before it is stored. Malware is refused with `422 INFECTED` and the bytes move to the quarantine (`DATA_DIR/quarantine/`), never served, listed for admin keys and purged after `QUARANTINE_DAYS`. When clamd cannot be asked the upload is refused with `503 SCAN_UNAVAILABLE`, when clamd refuses the stream for its size with `413 SCAN_SIZE_LIMIT` (raise `StreamMaxLength`), unless `SCAN_FAIL_OPEN=true`. `/ready` pings clamd.
 - **Conventions.** File ids are `fil_<time><random>`, quarantine ids `qua_…` (the platform's one id format). Lists answer `{ items, nextCursor }`. No media route honours `Idempotency-Key`: every answer that could be replayed carries credentials (upload tickets, signed URLs, the restored file's `urls`), and restore and delete are safe to repeat anyway.
 - **Admin keys.** Key ids in `ADMIN_KEYS` see every key's files (`GET /v1/files?owner=` narrows), may rename, delete and restore them, and manage the quarantine. Other keys only ever see their own files; every file view carries its `owner`.
 - **Visibility.** `public` files have stable URLs with immutable caching. `private` files need `exp` and `sig` query parameters; signatures are bound to file id, variant and expiry.
@@ -65,7 +65,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 |---|---|---|---|
 | GET | `/health`, `/ready`, `/v1/info` | none | Liveness; readiness (database and data directory writable, cached 30 s); service identity (version, API version, capabilities, schema version, service-core version). |
 | PUT | `/v1/files?visibility=&name=` | API key | Upload raw body. `201` with `file`. Headers: `Content-Type`, `X-File-Name`. |
-| GET | `/v1/files?limit=&cursor=&owner=` | API key | Own files, newest first; admin keys see every key's files, `owner` narrows. |
+| GET | `/v1/files?limit=&cursor=&owner=&deleted=` | API key | Own files, newest first; admin keys see every key's files, `owner` narrows. `deleted=true` lists the trash instead (soft-deleted, not yet purged; `deletedAt` set, `urls` null) so a file can be found and restored without remembering its id. |
 | GET / PATCH / DELETE | `/v1/files/:id` | API key | Metadata; change `visibility` / `name`; soft delete (`204`). |
 | POST | `/v1/files/:id/restore` | API key | Undo a soft delete within the grace period. |
 | POST | `/v1/files/:id/urls?ttl=` | API key | Fresh URLs (signed for private files, `ttl` seconds, max 7 days). |
@@ -81,7 +81,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 
 Delivery headers: strong `ETag` (304 on `If-None-Match`), `Accept-Ranges: bytes` with single-range `206`/`416`, `Cache-Control: public, max-age=31536000, immutable` for public files and `no-store` for private ones, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`. Images are `inline`; PDFs and everything else are `attachment` with `X-Frame-Options: DENY`.
 
-Error codes: `UNSUPPORTED_TYPE` (415), `TOO_LARGE` (413), `INVALID_IMAGE`, `INFECTED` (422), `SCAN_UNAVAILABLE` (503), `EMPTY`, `INVALID_ARGUMENT`, `NOT_AN_IMAGE`, `VALIDATION_FAILED` (400), `INVALID_TICKET`, `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND`, `UNKNOWN_VARIANT` (404), `RATE_LIMITED` (429).
+Error codes: `UNSUPPORTED_TYPE` (415), `TOO_LARGE` (413), `INVALID_IMAGE`, `INFECTED` (422), `SCAN_UNAVAILABLE` (503), `SCAN_SIZE_LIMIT` (413), `EMPTY`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `NOT_AN_IMAGE`, `VALIDATION_FAILED` (400), `INVALID_TICKET`, `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND`, `UNKNOWN_VARIANT` (404), `RATE_LIMITED` (429).
 
 ### Typical flows
 

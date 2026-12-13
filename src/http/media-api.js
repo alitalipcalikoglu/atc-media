@@ -26,7 +26,7 @@ class FileCursor {
   /** @param {string} cursor */
   static decode(cursor) {
     const m = /^(\d{1,16}):((?:fil|qua)_[0-9a-z]{6,12}[0-9a-f]{16})$/.exec(Buffer.from(cursor, 'base64url').toString());
-    if (!m) throw new MediaError('INVALID_ARGUMENT', 'invalid cursor');
+    if (!m) throw new MediaError('INVALID_CURSOR', 'invalid cursor');
     return { createdAt: Number(m[1]), id: m[2] };
   }
 }
@@ -126,7 +126,8 @@ export class MediaApi {
       visibility: f.visibility,
       owner: f.api_key_id,
       createdAt: new Date(f.created_at).toISOString(),
-      urls: this.service.urls(f, ttlSec),
+      deletedAt: f.deleted_at === null ? null : new Date(f.deleted_at).toISOString(),
+      urls: f.deleted_at === null ? this.service.urls(f, ttlSec) : null,
     };
   }
 
@@ -158,8 +159,8 @@ export class MediaApi {
       const target = await this.service.resolve(file, variant, { signal: abort.signal });
       if (query.download === '1') reply.header('x-media-force-download', '1');
       this.counters.downloads += 1;
-      this.counters.bytesOut += target.size;
-      return this.fileServer.send(request, reply, file, target, variant);
+      this.counters.bytesOut += await this.fileServer.send(request, reply, file, target, variant);
+      return reply;
     };
     /** @type {import('fastify').RouteShorthandOptions} */
     const opts = { schema: { params: Schemas.idVariantParams, querystring: Schemas.downloadQuery }, logLevel: 'warn' };
@@ -218,10 +219,11 @@ export class MediaApi {
     api.get('/usage', async (request) => s.usage(request.apiKeyId));
 
     api.get('/files', { schema: { querystring: Schemas.listQuery } }, async (request) => {
-      const q = /** @type {{ limit?: string, cursor?: string, owner?: string }} */ (request.query);
+      const q = /** @type {{ limit?: string, cursor?: string, owner?: string, deleted?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 20;
       const scope = this.#scope(request);
-      const rows = s.list(scope ?? q.owner ?? null, { limit: limit + 1, before: q.cursor ? FileCursor.decode(q.cursor) : undefined });
+      // `deleted=true` browses the trash: soft-deleted files still inside TRASH_GRACE_MS, restorable by id.
+      const rows = s.list(scope ?? q.owner ?? null, { limit: limit + 1, before: q.cursor ? FileCursor.decode(q.cursor) : undefined, deleted: q.deleted === 'true' });
       const items = rows.slice(0, limit);
       const last = items.at(-1);
       return { items: items.map((f) => this.#view(f)), nextCursor: rows.length > limit && last ? FileCursor.encode(last) : null };
