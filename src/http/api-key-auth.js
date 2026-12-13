@@ -1,18 +1,32 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
+import { MediaError } from '../domain/errors.js';
 
 /** @typedef {import('../types.js').ApiKey} ApiKey */
 
 /**
- * Bearer API-key authentication for Fastify. Thin wrapper over service-core's `ApiKeyAuth`: no
- * role model here (media's keys have never had one — `id:secret` only), so `decorate` attaches
- * just `request.apiKeyId`, and `identify()` keeps returning the id string it always returned
- * (not the whole key object core itself would return), so nothing downstream sees a new shape.
+ * Bearer API-key authentication for Fastify. Thin wrapper over service-core's `ApiKeyAuth` with the
+ * platform role scheme (`read|write|readwrite|admin`, core `ApiKeyAuth.ROLES`): `decorate` attaches
+ * `request.apiKeyId` and `request.apiKeyRole`, and `identify()` keeps returning the id string it
+ * always returned (not the whole key object core itself would return).
  */
 export class ApiKeyAuth {
   /** @param {ApiKey[]} apiKeys */
   constructor(apiKeys) {
     this.core = new CoreApiKeyAuth(apiKeys, {
-      decorate: (request, key) => { request.apiKeyId = key.id; },
+      decorate: (request, key) => { request.apiKeyId = key.id; request.apiKeyRole = /** @type {ApiKey} */ (key).role; },
+    });
+  }
+
+  /**
+   * Route-level role guard, registered as `preValidation` so a key without the role gets 403 before
+   * the body is validated. Core `GRANTS`: `read` for listing and metadata, `write` for uploads and
+   * changes, `admin` for the quarantine and every key's files.
+   * @param {'read'|'write'|'admin'} need
+   */
+  static require(need) {
+    return CoreApiKeyAuth.require(need, {
+      roleOf: (request) => request.apiKeyRole,
+      makeError: (n) => new MediaError('FORBIDDEN', `this API key has no ${n} access`),
     });
   }
 

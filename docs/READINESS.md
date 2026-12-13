@@ -21,7 +21,9 @@ upload is streamed to a ClamAV daemon (INSTREAM); an infected file is quarantine
 ## Persistence
 
 SQLite (`DB_PATH`): `blobs` (sha256-keyed), `files` (references a blob, soft-delete via
-`deleted_at`), `upload_tickets` (hashed token, single use). Object storage on disk:
+`deleted_at`), `upload_tickets` (hashed token, single use), `quarantine` (infected uploads). 3
+migrations by `user_version` (v1 base schema, v2 the Stage 8.1 purge token on `blobs`, v3 the
+`quarantine` table), applied in order on start. Object storage on disk:
 `<dataDir>/objects/<sha2>/<sha4>/<sha256>` (immutable originals), `<dataDir>/variants/<sha256>/
 <name>.webp` (derived), `<dataDir>/tmp/<uuid>` (in-flight uploads, written with `flags:'wx', mode
 0600`, moved into place with `rename`), `<dataDir>/trash/<token>.object` / `<token>.variants`
@@ -38,7 +40,8 @@ the canonical path but not yet permanently removed; never referenced by anything
 directory layout exists and is writable (`mkdir` with `recursive: true`) — it is safe to poll.
 Before Stage 0 this called the *destructive* `init()` (now renamed `prepare()`), which wipes `tmp/`
 on every call; that method now runs exactly once, from `Application.start()`, never from a probe.
-Cached 30 s.
+Cached 30 s. A failure answers `503 {status:'unavailable', error:'a dependency is not ready'}`; the
+cause is logged, never returned, since the route needs no credentials.
 
 ## Graceful shutdown
 

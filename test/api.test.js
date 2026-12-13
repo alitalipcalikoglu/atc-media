@@ -217,3 +217,29 @@ test('trash: deleted=true lists soft-deleted files with deletedAt and no urls, s
   assert.equal((await call('POST', `/v1/files/${a.id}/urls?ttl=1`)).statusCode, 200);
   assert.equal((await call('GET', `/v1/files?cursor=${Buffer.from('nope').toString('base64url')}`)).json().error.code, 'INVALID_CURSOR');
 });
+
+test('contract: the role check runs before validation (403 beats 400); read keys cannot write, write keys cannot read; HEAD serves headers only', async () => {
+  const READ_KEY = 'r'.repeat(40);
+  const WRITE_KEY = 'w'.repeat(40);
+  const roles = await testMediaService({ MEDIA_API_KEYS: `test:${API_KEY},reader:${READ_KEY}:read,writer:${WRITE_KEY}:write` });
+  const api = await new MediaApi({ ...roles, version: RUNTIME_VERSION, logger: silentLog }).build();
+  await api.ready();
+  try {
+    const png = await testImage({ format: 'png', width: 20, height: 20 });
+    const up = await api.inject({ method: 'PUT', url: '/v1/files?name=p.png&visibility=public', headers: { authorization: `Bearer ${WRITE_KEY}`, 'content-type': 'image/png' }, payload: png });
+    assert.equal(up.statusCode, 201, up.body);
+    const id = up.json().file.id;
+    const broken = await api.inject({ method: 'PATCH', url: `/v1/files/${id}`, headers: { authorization: `Bearer ${READ_KEY}` }, payload: { nonsense: true } });
+    assert.deepEqual([broken.statusCode, broken.json().error.code], [403, 'FORBIDDEN'], 'a read key with a broken body is a permission error first');
+    assert.equal((await api.inject({ method: 'PATCH', url: `/v1/files/${id}`, headers: { authorization: `Bearer ${WRITE_KEY}` }, payload: { nonsense: true } })).statusCode, 400, 'the write key passes the role check and fails validation');
+    assert.equal((await api.inject({ url: '/v1/files', headers: { authorization: `Bearer ${WRITE_KEY}` } })).statusCode, 403, 'a write key is write-only');
+    assert.equal((await api.inject({ url: '/v1/files', headers: { authorization: `Bearer ${READ_KEY}` } })).statusCode, 200);
+    assert.equal((await api.inject({ url: '/v1/quarantine', headers: { authorization: `Bearer ${API_KEY}` } })).json().error.code, 'FORBIDDEN', 'readwrite is not admin');
+    const head = await api.inject({ method: 'HEAD', url: `/files/${id}/original` });
+    assert.equal(head.statusCode, 200);
+    assert.deepEqual([head.headers['content-type'], head.body], ['image/png', ''], 'headers without a body');
+  } finally {
+    await api.close();
+    await roles.cleanup();
+  }
+});

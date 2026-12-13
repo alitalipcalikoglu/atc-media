@@ -57,3 +57,13 @@ test('Config: KEY_MAX_UPLOAD_BYTES maps key ids to limits and rejects unknown ke
   assert.throws(() => Config.fromEnv({ ...base, KEY_MAX_UPLOAD_BYTES: 'ghost:5000' }), (e) => e instanceof ConfigError && /unknown key "ghost"/.test(e.message));
   assert.throws(() => Config.fromEnv({ ...base, KEY_MAX_UPLOAD_BYTES: 'a:12' }), ConfigError);
 });
+
+test('contract: keys carry the platform role, ADMIN_KEYS still grants admin, PUBLIC_BASE_URL must be https, PORT 0 only for tests', () => {
+  const c = testConfig({ MEDIA_API_KEYS: `a:${'a'.repeat(40)}:read,b:${'b'.repeat(40)},c:${'c'.repeat(40)}:admin,d:${'d'.repeat(40)}:write`, ADMIN_KEYS: 'b' });
+  assert.deepEqual(c.apiKeys.map((k) => [k.id, k.role]), [['a', 'read'], ['b', 'admin'], ['c', 'admin'], ['d', 'write']], 'no role means readwrite unless ADMIN_KEYS lists the id');
+  assert.deepEqual(c.adminKeys, ['b', 'c']);
+  assert.throws(() => testConfig({ MEDIA_API_KEYS: `a:${'a'.repeat(40)}:owner` }), (e) => e instanceof ConfigError && /must be one of/.test(e.message));
+  assert.throws(() => testConfig({ PUBLIC_BASE_URL: 'http://media.local' }), /ALLOW_INSECURE_URLS/);
+  assert.equal(testConfig({ PUBLIC_BASE_URL: 'http://media.local', ALLOW_INSECURE_URLS: 'true' }).publicBaseUrl, 'http://media.local');
+  assert.throws(() => testConfig({ PORT: '0' }), /ALLOW_EPHEMERAL_PORT/);
+});

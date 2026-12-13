@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
@@ -96,7 +97,8 @@ export class Config {
     const keyPath = r.optional('TLS_KEY_PATH');
     if (Boolean(certPath) !== Boolean(keyPath)) throw new ConfigError('TLS_CERT_PATH and TLS_KEY_PATH must be set together');
 
-    const publicBaseUrl = r.required('PUBLIC_BASE_URL').replace(/\/+$/, '');
+    // https only; http needs ALLOW_INSECURE_URLS=true (a local install), see EnvReader#url.
+    const publicBaseUrl = r.url('PUBLIC_BASE_URL', { required: true });
     if (!/^https?:\/\/[^\s/]+$/.test(publicBaseUrl)) throw new ConfigError('PUBLIC_BASE_URL must be an origin like https://media.example.com');
 
     const signingSecret = r.required('SIGNING_SECRET');
@@ -120,10 +122,13 @@ export class Config {
     const corsOrigins = r.list('CORS_ORIGINS', '');
     for (const o of corsOrigins) if (o !== '*' && !/^https?:\/\/[^\s/]+$/.test(o)) throw new ConfigError(`CORS_ORIGINS entry "${o}" must be an origin`);
 
-    const apiKeys = Config.#parseApiKeys(r.required('MEDIA_API_KEYS'));
-    const keyIds = apiKeys.map((k) => k.id);
-    const adminKeys = r.list('ADMIN_KEYS', '');
-    for (const id of adminKeys) if (!keyIds.includes(id)) throw new ConfigError(`ADMIN_KEYS names unknown key "${id}"`);
+    const parsedKeys = Config.#parseApiKeys(r.required('MEDIA_API_KEYS'));
+    const keyIds = parsedKeys.map((k) => k.id);
+    // ADMIN_KEYS predates the role field and keeps working: an id listed there gets the `admin` role.
+    const listedAdmins = r.list('ADMIN_KEYS', '');
+    for (const id of listedAdmins) if (!keyIds.includes(id)) throw new ConfigError(`ADMIN_KEYS names unknown key "${id}"`);
+    const apiKeys = parsedKeys.map((k) => (listedAdmins.includes(k.id) ? { ...k, role: /** @type {const} */ ('admin') } : k));
+    const adminKeys = apiKeys.filter((k) => k.role === 'admin').map((k) => k.id);
     const clamdHost = r.optional('CLAMD_HOST');
     const clamd = clamdHost ? {
       host: clamdHost,
@@ -132,7 +137,7 @@ export class Config {
     } : null;
 
     return new Config({
-      port: r.integer('PORT', 3003, { min: 1, max: 65535 }),
+      port: r.port('PORT', 3003),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -199,6 +204,6 @@ export class Config {
    * @returns {ApiKey[]}
    */
   static #parseApiKeys(raw) {
-    return parseApiKeys(raw, 'MEDIA_API_KEYS', { minSecretLength: Config.MIN_SECRET_LENGTH });
+    return /** @type {ApiKey[]} */ (parseApiKeys(raw, 'MEDIA_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], minSecretLength: Config.MIN_SECRET_LENGTH }));
   }
 }

@@ -46,8 +46,9 @@ npm run typecheck
 - **Variants** are presets from `VARIANTS` (`thumb:200x200:cover`, `medium:800`, …), generated on first request, cached on disk, served as WebP, never enlarged.
 - **Virus scan (optional).** With `CLAMD_HOST` set, every upload (API and ticket) is streamed to a ClamAV daemon before it is stored. Malware is refused with `422 INFECTED` and the bytes move to the quarantine (`DATA_DIR/quarantine/`), never served, listed for admin keys and purged after `QUARANTINE_DAYS`. When clamd cannot be asked the upload is refused with `503 SCAN_UNAVAILABLE`, when clamd refuses the stream for its size with `413 SCAN_SIZE_LIMIT` (raise `StreamMaxLength`), unless `SCAN_FAIL_OPEN=true`. `/ready` pings clamd.
 - **Conventions.** File ids are `fil_<time><random>`, quarantine ids `qua_…` (the platform's one id format). Lists answer `{ items, nextCursor }`. No media route honours `Idempotency-Key`: every answer that could be replayed carries credentials (upload tickets, signed URLs, the restored file's `urls`), and restore and delete are safe to repeat anyway.
-- **Admin keys.** Key ids in `ADMIN_KEYS` see every key's files (`GET /v1/files?owner=` narrows), may rename, delete and restore them, and manage the quarantine. Other keys only ever see their own files; every file view carries its `owner`.
-- **Visibility.** `public` files have stable URLs with immutable caching. `private` files need `exp` and `sig` query parameters; signatures are bound to file id, variant and expiry.
+- **Roles.** `MEDIA_API_KEYS` entries are `id:secret[:role]` with the platform scheme `read` | `write` | `readwrite` (default) | `admin`: `read` lists files, reads metadata and mints URLs; `write` uploads, changes, deletes, restores and issues tickets; `readwrite` does both. A key without the role gets `403 FORBIDDEN` before the body is validated. Key ids in `ADMIN_KEYS` get the `admin` role too (the older way to say it; both work).
+- **Admin keys.** `admin` keys see every key's files (`GET /v1/files?owner=` narrows), may rename, delete and restore them, and manage the quarantine. Other keys only ever see their own files; every file view carries its `owner`.
+- **Visibility.** `public` files have stable URLs with immutable caching. `private` files need `exp` and `sig` query parameters; signatures are bound to file id, variant and expiry. Turning a served `public` file `private` stops this service from serving it without a signature at once, but a CDN or browser that cached it under the one-year immutable policy keeps its copy until that expires: for content that must disappear, delete the file (its URL changes on re-upload) rather than flipping visibility.
 
 ## Boundaries
 
@@ -81,7 +82,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 
 Delivery headers: strong `ETag` (304 on `If-None-Match`), `Accept-Ranges: bytes` with single-range `206`/`416`, `Cache-Control: public, max-age=31536000, immutable` for public files and `no-store` for private ones, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`. Images are `inline`; PDFs and everything else are `attachment` with `X-Frame-Options: DENY`.
 
-Error codes: `UNSUPPORTED_TYPE` (415), `TOO_LARGE` (413), `INVALID_IMAGE`, `INFECTED` (422), `SCAN_UNAVAILABLE` (503), `SCAN_SIZE_LIMIT` (413), `EMPTY`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `NOT_AN_IMAGE`, `VALIDATION_FAILED` (400), `INVALID_TICKET`, `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND`, `UNKNOWN_VARIANT` (404), `RATE_LIMITED` (429).
+Error codes: `UNSUPPORTED_TYPE` (415), `TOO_LARGE`, `SCAN_SIZE_LIMIT` (413), `INVALID_IMAGE`, `INFECTED` (422), `SCAN_UNAVAILABLE`, `VARIANT_BUSY` (503), `EMPTY`, `STREAM_ERROR`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `NOT_AN_IMAGE`, `VALIDATION_FAILED` (400), `INVALID_TICKET`, `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND`, `UNKNOWN_VARIANT` (404), `RATE_LIMITED` (429), `QUOTA_EXCEEDED`, `STORAGE_FULL` (507: here a quota is storage, so the status is Insufficient Storage, unlike notify's 429 send quota). Full contract: [openapi.yaml](openapi.yaml).
 
 ### Typical flows
 
@@ -114,7 +115,7 @@ Required: `MEDIA_API_KEYS`, `PUBLIC_BASE_URL`, `SIGNING_SECRET`. `PUBLIC_BASE_UR
 - `STORAGE_DRIVER` (default `local`) — which `Storage` backend to use. `local` (`LocalStorage`) is the only value that exists today; anything else fails startup immediately with a `ConfigError`, never a silent fallback. See "Code layout" for the `Storage` interface itself.
 - `MAX_CONCURRENT_VARIANTS` (default `4`) and `VARIANT_WAIT_TIMEOUT_MS` (default `30000`) — bound CPU-heavy on-demand variant generation; see "Scaling model" below for the exact semantics.
 - `CLAMD_HOST`, `CLAMD_PORT` (default `3310`), `CLAMD_TIMEOUT_MS` (default `30000`), `SCAN_FAIL_OPEN` (default `false`), `QUARANTINE_DAYS` (default `30`) — the optional virus scan; see "Model".
-- `ADMIN_KEYS` — comma-separated key ids from `MEDIA_API_KEYS` with access to every key's files and the quarantine; an unknown id fails startup.
+- `ADMIN_KEYS` — comma-separated key ids from `MEDIA_API_KEYS` that get the `admin` role (same as `:admin` on the entry) with access to every key's files and the quarantine; an unknown id fails startup.
 - `TRASH_GRACE_MS` (default `3600000`, one hour) and `TRASH_MAX_ENTRIES` (default `1000`) — trash reconciliation's age threshold and per-run cap; see "Maintenance" below.
 
 ### Rotating `SIGNING_SECRET`

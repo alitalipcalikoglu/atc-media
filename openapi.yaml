@@ -783,6 +783,59 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
+    head:
+      operationId: atc-media.files.headDeliver
+      tags: [Delivery]
+      summary: Headers of a file's original bytes or an image variant, without the body
+      description: |
+        Same gating, status codes, `ETag`, `Content-Type`, `Content-Length` and cache headers as the
+        `GET`, with an empty body; a `Range` header is ignored. A CDN or a browser uses it to revalidate.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/FileId' }
+        - name: variant
+          in: path
+          required: true
+          description: "`original`, or a configured variant preset name."
+          schema: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
+        - name: exp
+          in: query
+          required: false
+          description: |
+            Signature expiry, Unix seconds. Required (together with `sig`) only to read a
+            `private` file; ignored for a `public` file. Not a securityScheme — verified inside
+            the handler, not by auth middleware.
+          schema: { type: string, pattern: '^\d{1,12}$' }
+        - name: sig
+          in: query
+          required: false
+          description: base64url HMAC-SHA256 signature. Required (together with `exp`) only to read a `private` file; ignored for a `public` file.
+          schema: { type: string, maxLength: 64 }
+        - name: download
+          in: query
+          required: false
+          description: |
+            When `1`, adds an `X-Media-Force-Download: 1` response header. Note this header is
+            informational only: it does **not** itself change `Content-Disposition`, which is
+            always derived solely from whether the delivered MIME type is an image (`inline`) or
+            not (`attachment`) — confirmed from source, not a design assumption.
+          schema: { type: string, enum: ['1'] }
+        - name: Range
+          in: header
+          required: false
+          description: Single-range only; see the operation description.
+          schema: { type: string, example: 'bytes=0-1023' }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        '200': { description: Headers only. }
+        '304': { description: Not modified. }
+        '401': { description: "Missing, invalid or expired `exp`+`sig` on a private file.", content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+        '404': { description: "`NOT_FOUND` or `UNKNOWN_VARIANT`.", content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
   /metrics:
     get:
       operationId: atc-media.ops.metrics
@@ -916,7 +969,15 @@ components:
           type: object
           required: [code, message]
           properties:
-            code: { type: string, description: "Stable machine-readable code, e.g. `NOT_FOUND`, `VALIDATION_FAILED`." }
+            code:
+              type: string
+              description: >-
+                Stable machine-readable code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `EMPTY`,
+                `STREAM_ERROR`, `NOT_AN_IMAGE` (400); `UNAUTHORIZED`, `INVALID_TICKET` (401); `FORBIDDEN` (403);
+                `NOT_FOUND`, `UNKNOWN_VARIANT` (404); `TOO_LARGE`, `SCAN_SIZE_LIMIT` (413); `UNSUPPORTED_TYPE` (415);
+                `INVALID_IMAGE`, `INFECTED` (422); `RATE_LIMITED` (429); `VARIANT_BUSY`, `SCAN_UNAVAILABLE` (503);
+                `QUOTA_EXCEEDED` (the key's storage quota, `details.limitBytes`) and `STORAGE_FULL` (the disk) are
+                507, Insufficient Storage: in this service a quota is storage, not a rate.
             message: { type: string }
             details:
               description: |

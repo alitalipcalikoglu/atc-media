@@ -79,6 +79,7 @@ export class MediaApi {
     app.addContentTypeParser('*', (_request, payload, done) => done(null, payload));
     registerRequestContext(app, { trustProxy: config.trustProxy });
     app.decorateRequest('apiKeyId', '');
+    app.decorateRequest('apiKeyRole', /** @type {any} */ (''));
     app.setErrorHandler(createErrorHandler(MediaError, {
       extra: (err, _request, reply) => {
         if (err.code === 'FST_ERR_CTP_BODY_TOO_LARGE') { reply.code(413).send({ error: { code: 'TOO_LARGE', message: `upload exceeds ${this.config.maxUploadBytes} bytes` } }); return true; }
@@ -180,16 +181,11 @@ export class MediaApi {
   }
 
   /**
-   * The owner filter for a request: admin keys (ADMIN_KEYS) see and manage every key's files.
+   * The owner filter for a request: `admin` keys (by role, or listed in ADMIN_KEYS) see and manage every key's files.
    * @param {FastifyRequest} request @returns {string|undefined}
    */
   #scope(request) {
-    return this.config.adminKeys.includes(request.apiKeyId) ? undefined : request.apiKeyId;
-  }
-
-  /** @param {FastifyRequest} request */
-  #requireAdmin(request) {
-    if (this.#scope(request) !== undefined) throw new MediaError('FORBIDDEN', 'this key is not in ADMIN_KEYS');
+    return request.apiKeyRole === 'admin' ? undefined : request.apiKeyId;
   }
 
   /** @param {Record<string, any>} q */
@@ -208,7 +204,11 @@ export class MediaApi {
     });
     const s = this.service;
 
-    api.put('/files', { config: { audit: AuditClient.route('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
+    // preValidation: a key without the role gets 403 before the body is validated.
+    const read = { preValidation: ApiKeyAuth.require('read') };
+    const write = { preValidation: ApiKeyAuth.require('write') };
+    const admin = { preValidation: ApiKeyAuth.require('admin') };
+    api.put('/files', { ...write, config: { audit: AuditClient.route('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
       const q = /** @type {{ visibility?: 'public'|'private', name?: string }} */ (request.query);
       const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { apiKeyId: request.apiKeyId, visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request) });
       this.counters.uploads += 1;
@@ -216,9 +216,9 @@ export class MediaApi {
       return reply.code(201).send({ file: this.#view(f) });
     });
 
-    api.get('/usage', async (request) => s.usage(request.apiKeyId));
+    api.get('/usage', read, async (request) => s.usage(request.apiKeyId));
 
-    api.get('/files', { schema: { querystring: Schemas.listQuery } }, async (request) => {
+    api.get('/files', { ...read, schema: { querystring: Schemas.listQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string, owner?: string, deleted?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 20;
       const scope = this.#scope(request);
@@ -229,39 +229,38 @@ export class MediaApi {
       return { items: items.map((f) => this.#view(f)), nextCursor: rows.length > limit && last ? FileCursor.encode(last) : null };
     });
 
-    api.get('/files/:id', { schema: { params: Schemas.idParams } }, async (request) => ({
+    api.get('/files/:id', { ...read, schema: { params: Schemas.idParams } }, async (request) => ({
       file: this.#view(s.get(/** @type {{ id: string }} */ (request.params).id, this.#scope(request))),
     }));
 
-    api.patch('/files/:id', { config: { audit: AuditClient.route('atc-media.file.update', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id }), (r) => ({ patch: r.body })) },  schema: { params: Schemas.idParams, body: Schemas.patchBody } }, async (request) => ({
+    api.patch('/files/:id', { ...write, config: { audit: AuditClient.route('atc-media.file.update', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id }), (r) => ({ patch: r.body })) },  schema: { params: Schemas.idParams, body: Schemas.patchBody } }, async (request) => ({
       file: this.#view(s.update(/** @type {{ id: string }} */ (request.params).id, this.#scope(request), /** @type {any} */ (request.body))),
     }));
 
-    api.delete('/files/:id', { config: { audit: AuditClient.route('atc-media.file.delete', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams } }, async (request, reply) => {
+    api.delete('/files/:id', { ...write, config: { audit: AuditClient.route('atc-media.file.delete', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams } }, async (request, reply) => {
       s.delete(/** @type {{ id: string }} */ (request.params).id, this.#scope(request));
       return reply.code(204).send();
     });
 
     // Not idempotent on purpose: the answer carries signed URLs, which must never sit in the replay store.
-    api.post('/files/:id/restore', { config: { audit: AuditClient.route('atc-media.file.restore', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams } }, async (request) => ({
+    api.post('/files/:id/restore', { ...write, config: { audit: AuditClient.route('atc-media.file.restore', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams } }, async (request) => ({
       file: this.#view(s.restore(/** @type {{ id: string }} */ (request.params).id, this.#scope(request))),
     }));
 
-    api.post('/files/:id/urls', { schema: { params: Schemas.idParams, querystring: Schemas.signQuery } }, async (request) => {
+    api.post('/files/:id/urls', { ...read, schema: { params: Schemas.idParams, querystring: Schemas.signQuery } }, async (request) => {
       const f = s.get(/** @type {{ id: string }} */ (request.params).id, this.#scope(request));
       const q = /** @type {{ ttl?: string }} */ (request.query);
       const ttl = q.ttl ? Math.min(Number(q.ttl), 604_800) : undefined;
       return { urls: s.urls(f, ttl) };
     });
 
-    api.post('/uploads', { config: { audit: AuditClient.route('atc-media.upload.ticket', (_r, b) => ({ type: 'ticket', id: TicketStore.hash(b.token) })) },  schema: { body: Schemas.ticketBody } }, async (request, reply) => {
+    api.post('/uploads', { ...write, config: { audit: AuditClient.route('atc-media.upload.ticket', (_r, b) => ({ type: 'ticket', id: TicketStore.hash(b.token) })) },  schema: { body: Schemas.ticketBody } }, async (request, reply) => {
       const body = /** @type {any} */ (request.body ?? {});
       const t = s.createTicket({ apiKeyId: request.apiKeyId, ...body });
       return reply.code(201).send({ ...t, expiresAt: new Date(t.expiresAt).toISOString(), method: 'PUT' });
     });
 
-    api.get('/quarantine', { schema: { querystring: Schemas.quarantineQuery } }, async (request) => {
-      this.#requireAdmin(request);
+    api.get('/quarantine', { ...admin, schema: { querystring: Schemas.quarantineQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
       const rows = s.listQuarantine({ limit: limit + 1, before: q.cursor ? FileCursor.decode(q.cursor) : undefined });
@@ -270,8 +269,7 @@ export class MediaApi {
       return { items: items.map((x) => MediaApi.#quarantineView(x)), nextCursor: rows.length > limit && last ? FileCursor.encode(/** @type {any} */ (last)) : null };
     });
 
-    api.delete('/quarantine/:id', { config: { audit: AuditClient.route('atc-media.quarantine.delete', (r) => ({ type: 'quarantine', id: /** @type {any} */ (r.params).id })) }, schema: { params: Schemas.quarantineParams } }, async (request, reply) => {
-      this.#requireAdmin(request);
+    api.delete('/quarantine/:id', { ...admin, config: { audit: AuditClient.route('atc-media.quarantine.delete', (r) => ({ type: 'quarantine', id: /** @type {any} */ (r.params).id })) }, schema: { params: Schemas.quarantineParams } }, async (request, reply) => {
       await s.deleteQuarantined(/** @type {{ id: string }} */ (request.params).id);
       return reply.code(204).send();
     });
