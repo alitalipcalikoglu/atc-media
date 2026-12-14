@@ -87,6 +87,14 @@ test('infected upload: 422 INFECTED, quarantined, admin lists and deletes it', a
   assert.equal(page.nextCursor, null);
   assert.equal(list[0].owner, 'other');
   assert.equal(list[0].signature, 'Eicar-Test-Signature');
+  // Regression: the quarantine cursor is the core opaque cursor; garbage, wrong-shape (a file id) and the old `<ms>:<id>` form are 400.
+  const enc = (/** @type {string} */ v) => Buffer.from(v).toString('base64url');
+  for (const bad of ['x y', enc('[]'), enc(JSON.stringify({ at: 1, id: 'fil_mgx1k2ab0123456789abcdef' })), enc(`${Date.now()}:${qid}`)]) {
+    const r = await app.inject({ url: `/v1/quarantine?cursor=${encodeURIComponent(bad)}`, headers: admin });
+    assert.deepEqual([r.statusCode, r.json().error.code], [400, 'INVALID_CURSOR'], bad);
+  }
+  const good = enc(JSON.stringify({ at: Date.now() + 60_000, id: 'qua_zzzzzzzzffffffffffffffff' }));
+  assert.equal((await app.inject({ url: `/v1/quarantine?cursor=${good}`, headers: admin })).json().items.length, 1, 'a well-formed position pages');
   assert.equal((await app.inject({ url: '/v1/files', headers: user })).json().items.every((/** @type {any} */ f) => f.name !== 'bad.csv'), true);
   assert.ok(existsSync(join(t.dir, 'quarantine', qid)), 'bytes kept in quarantine');
   assert.match((await app.inject({ url: '/metrics', headers: admin })).body, /media_quarantined 1/);

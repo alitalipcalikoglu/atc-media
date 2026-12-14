@@ -30,13 +30,13 @@ export class Schemas {
   static listQuery = {
     type: 'object', additionalProperties: false,
     properties: {
-      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 128 }, owner: { type: 'string', pattern: '^[A-Za-z0-9_.-]{1,64}$' }, deleted: { type: 'string', enum: ['true', 'false'] },
+      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 512 }, owner: { type: 'string', pattern: '^[A-Za-z0-9_.-]{1,64}$' }, deleted: { type: 'string', enum: ['true', 'false'] },
       q: { type: 'string', minLength: 1, maxLength: 120 }, mime: Schemas.mime, sha256: Schemas.sha256, tag: Schemas.tag,
     },
   };
   static deleteQuery = { type: 'object', additionalProperties: false, properties: { permanent: { type: 'string', enum: ['true', 'false'] } } };
   static quarantineParams = { type: 'object', properties: { id: { type: 'string', pattern: Ids.pattern('qua') } }, required: ['id'] };
-  static quarantineQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', maxLength: 128 } } };
+  static quarantineQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', maxLength: 512 } } };
   static signQuery = { type: 'object', additionalProperties: false, properties: { ttl: { type: 'string', pattern: '^[1-9]\\d{0,6}$' } } };
 
   static ticketBody = {

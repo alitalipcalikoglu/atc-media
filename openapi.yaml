@@ -280,7 +280,7 @@ paths:
           in: query
           required: false
           description: Opaque `nextCursor` value from a previous page.
-          schema: { type: string, maxLength: 128 }
+          schema: { type: string, maxLength: 512 }
         - name: owner
           in: query
           required: false
@@ -300,7 +300,7 @@ paths:
         '400':
           description: |
             `VALIDATION_FAILED` (malformed `limit`/`cursor`) or `INVALID_CURSOR` (`cursor`
-            passed schema validation but does not decode to a well-formed keyset cursor).
+            passed schema validation but is not a `nextCursor` this list issued).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -576,7 +576,7 @@ paths:
           in: query
           required: false
           description: Opaque `nextCursor` from the previous page.
-          schema: { type: string, maxLength: 128 }
+          schema: { type: string, maxLength: 512 }
       responses:
         '200':
           description: Quarantined uploads.
@@ -589,7 +589,12 @@ paths:
                   items:
                     type: array
                     items: { $ref: '#/components/schemas/QuarantineItem' }
-                  nextCursor: { type: [string, 'null'] }
+                  nextCursor: { type: [string, 'null'], description: Opaque cursor for the next page, or null on the last page. }
+        '400':
+          description: "`VALIDATION_FAILED` (malformed `limit`/`cursor`) or `INVALID_CURSOR` (a `cursor` this list did not issue)."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':

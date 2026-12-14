@@ -29,7 +29,7 @@ test('rejects malformed values', () => {
 });
 
 test('Stage 8: STORAGE_DRIVER — only "local" is valid, unknown fails fast at startup', () => {
-  assert.equal(testConfig().storageDriver, 'local', 'default, backward compatible');
+  assert.equal(testConfig().storageDriver, 'local', 'default');
   assert.equal(testConfig({ STORAGE_DRIVER: 'local' }).storageDriver, 'local');
   assert.throws(() => Config.fromEnv({ ...fullEnv(), STORAGE_DRIVER: 's3' }), (e) => e instanceof ConfigError && /STORAGE_DRIVER/.test(e.message));
 });

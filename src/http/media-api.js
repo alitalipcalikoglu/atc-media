@@ -3,6 +3,7 @@ import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { MediaError } from '../domain/errors.js';
 import { Tags } from '../domain/tags.js';
 import { TicketStore } from '../store/ticket-store.js';
@@ -17,18 +18,33 @@ import { Schemas } from './schemas.js';
 /** @typedef {import('fastify').FastifyInstance} FastifyInstance */
 /** @typedef {import('fastify').FastifyRequest} FastifyRequest */
 
-/** Opaque keyset cursor for listing. */
-class FileCursor {
-  /** @param {FileRecord} row */
-  static encode(row) {
-    return Buffer.from(`${row.created_at}:${row.id}`).toString('base64url');
+/** Keyset positions (`{ at: created_at, id }`) behind the opaque cursors of the file and quarantine lists. */
+class ListCursors {
+  /**
+   * @param {Record<string, unknown>} p
+   * @returns {p is { at: number, id: string }}
+   */
+  static isFile(p) {
+    return Number.isSafeInteger(p.at) && typeof p.id === 'string' && /^fil_[0-9a-z]{6,12}[0-9a-f]{16}$/.test(p.id);
   }
 
-  /** @param {string} cursor */
-  static decode(cursor) {
-    const m = /^(\d{1,16}):((?:fil|qua)_[0-9a-z]{6,12}[0-9a-f]{16})$/.exec(Buffer.from(cursor, 'base64url').toString());
-    if (!m) throw new MediaError('INVALID_CURSOR', 'invalid cursor');
-    return { createdAt: Number(m[1]), id: m[2] };
+  /**
+   * @param {Record<string, unknown>} p
+   * @returns {p is { at: number, id: string }}
+   */
+  static isQuarantine(p) {
+    return Number.isSafeInteger(p.at) && typeof p.id === 'string' && /^qua_[0-9a-z]{6,12}[0-9a-f]{16}$/.test(p.id);
+  }
+
+  /**
+   * @param {string|undefined} raw
+   * @param {(p: Record<string, unknown>) => p is { at: number, id: string }} check
+   * @returns {{ createdAt: number, id: string }|undefined}
+   */
+  static before(raw, check) {
+    if (!raw) return undefined;
+    const p = Cursor.decode(raw, check);
+    return { createdAt: p.at, id: p.id };
   }
 }
 
@@ -278,10 +294,9 @@ export class MediaApi {
       const limit = q.limit ? Number(q.limit) : 20;
       const scope = this.#scope(request);
       // `deleted=true` browses the trash: soft-deleted files still inside DELETE_GRACE_DAYS, restorable by id.
-      const rows = s.list(scope ?? q.owner ?? null, { limit: limit + 1, before: q.cursor ? FileCursor.decode(q.cursor) : undefined, deleted: q.deleted === 'true', q: q.q, mime: q.mime, sha256: q.sha256, tag: q.tag });
-      const items = rows.slice(0, limit);
-      const last = items.at(-1);
-      return { items: items.map((f) => this.#view(f)), nextCursor: rows.length > limit && last ? FileCursor.encode(last) : null };
+      const rows = s.list(scope ?? q.owner ?? null, { limit: limit + 1, before: ListCursors.before(q.cursor, ListCursors.isFile), deleted: q.deleted === 'true', q: q.q, mime: q.mime, sha256: q.sha256, tag: q.tag });
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: last.created_at, id: last.id }));
+      return { items: items.map((f) => this.#view(f)), nextCursor };
     });
 
     api.get('/files/:id', { ...read, schema: { params: Schemas.idParams } }, async (request) => ({
@@ -324,10 +339,9 @@ export class MediaApi {
     api.get('/quarantine', { ...admin, schema: { querystring: Schemas.quarantineQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const rows = s.listQuarantine({ limit: limit + 1, before: q.cursor ? FileCursor.decode(q.cursor) : undefined });
-      const items = rows.slice(0, limit);
-      const last = items.at(-1);
-      return { items: items.map((x) => MediaApi.#quarantineView(x)), nextCursor: rows.length > limit && last ? FileCursor.encode(/** @type {any} */ (last)) : null };
+      const rows = s.listQuarantine({ limit: limit + 1, before: ListCursors.before(q.cursor, ListCursors.isQuarantine) });
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: Number(last.created_at), id: String(last.id) }));
+      return { items: items.map((x) => MediaApi.#quarantineView(x)), nextCursor };
     });
 
     api.delete('/quarantine/:id', { ...admin, config: { audit: AuditClient.route('atc-media.quarantine.delete', (r) => ({ type: 'quarantine', id: /** @type {any} */ (r.params).id })) }, schema: { params: Schemas.quarantineParams } }, async (request, reply) => {

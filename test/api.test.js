@@ -215,7 +215,16 @@ test('trash: deleted=true lists soft-deleted files with deletedAt and no urls, s
   assert.equal((await call('GET', '/v1/files?deleted=true&limit=100')).json().items.some((/** @type {any} */ f) => f.id === b.id), false);
   assert.equal((await call('POST', `/v1/files/${a.id}/urls?ttl=0`)).statusCode, 400);
   assert.equal((await call('POST', `/v1/files/${a.id}/urls?ttl=1`)).statusCode, 200);
-  assert.equal((await call('GET', `/v1/files?cursor=${Buffer.from('nope').toString('base64url')}`)).json().error.code, 'INVALID_CURSOR');
+  // Regression: the file cursor is the core opaque cursor; garbage, wrong-shape (a quarantine id) and the old `<ms>:<id>` form are 400.
+  const enc = (/** @type {string} */ v) => Buffer.from(v).toString('base64url');
+  for (const bad of ['nope!', enc('nope'), enc(JSON.stringify({ at: 1, id: 'qua_mgx1k2ab0123456789abcdef' })), enc('{"at":"1","id":"fil_mgx1k2ab0123456789abcdef"}'), enc(`${Date.now()}:${a.id}`)]) {
+    const res = await call('GET', `/v1/files?cursor=${encodeURIComponent(bad)}`);
+    assert.deepEqual([res.statusCode, res.json().error.code], [400, 'INVALID_CURSOR'], bad);
+  }
+  const p1 = (await call('GET', '/v1/files?limit=1')).json();
+  const p2 = (await call('GET', `/v1/files?limit=1&cursor=${encodeURIComponent(p1.nextCursor)}`)).json();
+  assert.equal(p2.items.length, 1);
+  assert.notEqual(p2.items[0].id, p1.items[0].id, 'the next page starts after the cursor');
 });
 
 test('contract: the role check runs before validation (403 beats 400); read keys cannot write, write keys cannot read; HEAD serves headers only', async () => {

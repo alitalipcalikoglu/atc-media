@@ -7,7 +7,6 @@ export class MediaError extends Error {
     FORBIDDEN: 403,
     INVALID_TICKET: 401,
     INVALID_ARGUMENT: 400,
-    INVALID_CURSOR: 400,
     SCAN_SIZE_LIMIT: 413,
     EMPTY: 400,
     STREAM_ERROR: 400,
