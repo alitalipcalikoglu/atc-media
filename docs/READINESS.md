@@ -21,9 +21,10 @@ upload is streamed to a ClamAV daemon (INSTREAM); an infected file is quarantine
 ## Persistence
 
 SQLite (`DB_PATH`): `blobs` (sha256-keyed), `files` (references a blob, soft-delete via
-`deleted_at`, `name_norm` for search), `file_tags`, `upload_tickets` (hashed token, single use; chunked sessions carry `total_bytes`/`chunk_size`) with `upload_chunks`, `quarantine` (infected uploads), `outbox` (file events). 4
+`deleted_at`, `name_norm` for search), `file_tags`, `upload_tickets` (hashed token, single use; chunked sessions carry `total_bytes`/`chunk_size`) with `upload_chunks`, `quarantine` (infected uploads), `outbox` (file events). 5
 migrations by `user_version` (v1 base schema, v2 the Stage 8.1 purge token on `blobs`, v3 the
-`quarantine` table, v4 search column, tags, chunked uploads and the event outbox), applied in order on start. Object storage on disk:
+`quarantine` table, v4 search column, tags, chunked uploads and the event outbox, v5 dead events and
+their indexes), applied in order on start. Object storage on disk:
 `<dataDir>/objects/<sha2>/<sha4>/<sha256>` (immutable originals), `<dataDir>/variants/<sha256>/
 <name>.webp` (derived), `<dataDir>/tmp/<uuid>` (in-flight uploads, written with `flags:'wx', mode
 0600`, moved into place with `rename`), `<dataDir>/trash/<token>.object` / `<token>.variants`
@@ -108,7 +109,9 @@ one half produces exactly the inconsistency named above.
 
 `GET /metrics`: `media_files`, `media_blobs`, `media_stored_bytes` are computed from the database
 at request time (durable). `media_uploads_total`, `media_downloads_total`,
-`media_downloaded_bytes_total` are process-local counters since start, explicitly not durable.
+`media_downloaded_bytes_total` are process-local counters since start, explicitly not durable. `media_outbox{state="pending|dead"}`
+(with `WEBHOOK_OUT_URL`): alert on `dead` above 0, see `GET /v1/outbox/dead`. `audit_forward_*`: alert
+on a rising `dropped` or a non-zero `refused_status`.
 
 ## Logging
 
@@ -285,6 +288,16 @@ throwing, idempotent re-maintenance, and that an unrelated purge — or a stale 
 late — never touches a live file's object or its (possibly freshly-regenerated) variants.
 - Disk full mid-upload: the write fails, the temp file is not moved into place, the client sees an
   error; no partial object is left in `objects/`.
+- Power loss or crash during an upload: content and directory entries are flushed to the device before
+  the file is recorded, and the file row, the use of its ticket and its event are one transaction. What
+  can be left is an object without a row, stored again by the retry. A ticket claimed by the cut-off request is
+  released at the next start (`recover()`), so the same session or ticket can be used again.
+- A chunk damaged in transit is refused and never replaces the stored one; one damaged on disk is found
+  while assembling, forgotten and named in `409 UPLOAD_INCOMPLETE`.
+- Concurrent uploads of one key: running uploads hold their bytes in memory (`QuotaReservations`) until
+  they are recorded, so together they cannot pass the quota. Relies on the one process per data directory.
+- atc-webhook-out down for longer than 20 attempts (about two hours): events are dead, kept 7 days, and
+  resent with `POST /v1/outbox/dead/requeue`.
 - Two instances sharing one `dataDir`: unsupported, see above — avoid.
 - `trash/` (Stage 8.2 quarantine): a crash between `detachForDelete` and `discardDetached` still
   leaks a quarantined copy there, same as always — but every maintenance pass now reconciles it

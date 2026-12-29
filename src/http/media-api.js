@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
-import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { AuditClient, AuditMetrics } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { MediaError } from '../domain/errors.js';
@@ -84,7 +84,7 @@ export class MediaApi {
    * @param {import('../db.js').Database} deps.db
    * @param {import('../store/file-store.js').FileStore} deps.files
    * @param {import('../store/ticket-store.js').TicketStore|null} [deps.tickets]  For the open-sessions metric.
-   * @param {import('../outbox.js').Outbox|null} [deps.outbox]  For the outbox metric and the `file-events` capability.
+   * @param {import('../outbox.js').Outbox|null} [deps.outbox]  Its dead events are listed and requeued here; also the outbox metric and the `file-events` capability.
    * @param {import('../types.js').Logger} [deps.logger]
    * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
    * @param {string} deps.version
@@ -142,7 +142,7 @@ export class MediaApi {
     registerInfo(app, {
       service: 'atc-media',
       version: this.version,
-      capabilities: ['content-dedup', 'signed-urls', 'ticketed-uploads', 'chunked-uploads', 'soft-delete', 'hard-delete', 'search', 'tags', 'variants', ...(config.clamd ? ['virus-scan'] : []), ...(this.outbox ? ['file-events'] : [])],
+      capabilities: ['content-dedup', 'signed-urls', 'ticketed-uploads', 'chunked-uploads', 'soft-delete', 'hard-delete', 'search', 'tags', 'variants', ...(config.clamd ? ['virus-scan'] : []), ...(this.outbox?.enabled ? ['file-events'] : [])],
       schemaVersion: this.db.schemaVersion,
     });
     this.#registerDelivery(app);
@@ -264,6 +264,11 @@ export class MediaApi {
     return { id: q.id, owner: q.api_key_id, name: q.name, mime: q.mime, size: q.size, sha256: q.sha256, signature: q.signature, createdAt: new Date(q.created_at).toISOString() };
   }
 
+  /** @param {import('../types.js').OutboxRow} e */
+  static #deadEventView(e) {
+    return { seq: e.seq, type: e.type, data: JSON.parse(e.data), attempts: e.attempts, lastError: e.last_error, createdAt: new Date(e.created_at).toISOString(), deadAt: new Date(/** @type {number} */ (e.dead_at)).toISOString() };
+  }
+
   /** @param {FastifyInstance} api */
   async #registerV1(api) {
     api.addHook('onRequest', this.auth.hook);
@@ -348,6 +353,16 @@ export class MediaApi {
       await s.deleteQuarantined(/** @type {{ id: string }} */ (request.params).id);
       return reply.code(204).send();
     });
+
+    // ---- file events that used up their attempts (admin keys: they name every key's files)
+    const { outbox } = this;
+    if (!outbox) return;
+    api.get('/outbox/dead', { ...admin, schema: { querystring: Schemas.deadQuery } }, async (request) => {
+      const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
+      const r = outbox.listDead({ limit: q.limit ? Number(q.limit) : 50, cursor: q.cursor });
+      return { items: r.items.map(MediaApi.#deadEventView), nextCursor: r.nextCursor };
+    });
+    api.post('/outbox/dead/requeue', { ...admin, config: { audit: AuditClient.route('atc-media.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: outbox.requeueDead(/** @type {any} */ (request.body)) }));
   }
 
   /** @param {FastifyInstance} ops */
@@ -363,10 +378,11 @@ export class MediaApi {
         '# HELP media_storage_free_bytes Free bytes on the data volume (only with MIN_FREE_BYTES set).', '# TYPE media_storage_free_bytes gauge', ...(this.config.minFreeBytes ? [`media_storage_free_bytes ${await this.service.storage.freeBytes() ?? 0}`] : []),
         '# HELP media_quarantined Infected uploads kept in quarantine.', '# TYPE media_quarantined gauge', `media_quarantined ${this.files.quarantineCount()}`,
         ...(this.tickets ? ['# HELP media_chunked_uploads Chunked upload sessions still open.', '# TYPE media_chunked_uploads gauge', `media_chunked_uploads ${this.tickets.openChunked(Date.now())}`] : []),
-        ...(this.outbox ? ['# HELP media_outbox File events waiting for atc-webhook-out (pending) or given up (dead).', '# TYPE media_outbox gauge', ...Object.entries(this.outbox.stats()).map(([state, n]) => `media_outbox{state="${state}"} ${n}`)] : []),
+        ...(this.outbox?.enabled ? ['# HELP media_outbox File events waiting for atc-webhook-out (pending) or given up (dead).', '# TYPE media_outbox gauge', ...Object.entries(this.outbox.stats()).map(([state, n]) => `media_outbox{state="${state}"} ${n}`)] : []),
         '# HELP media_uploads_total Successful uploads since start.', '# TYPE media_uploads_total counter', `media_uploads_total ${this.counters.uploads}`,
         '# HELP media_downloads_total Delivery requests since start.', '# TYPE media_downloads_total counter', `media_downloads_total ${this.counters.downloads}`,
         '# HELP media_downloaded_bytes_total Bytes requested since start.', '# TYPE media_downloaded_bytes_total counter', `media_downloaded_bytes_total ${this.counters.bytesOut}`,
+        ...AuditMetrics.lines(this.audit),
         '# HELP media_process_uptime_seconds Process uptime.', '# TYPE media_process_uptime_seconds gauge', `media_process_uptime_seconds ${process.uptime().toFixed(0)}`,
         '',
       ].join('\n');

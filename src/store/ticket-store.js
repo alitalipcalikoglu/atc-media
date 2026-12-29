@@ -21,13 +21,17 @@ export class TicketStore {
       live: db.prepare(`SELECT ${C} FROM upload_tickets WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`),
       claim: db.prepare(`UPDATE upload_tickets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`),
       release: db.prepare(`UPDATE upload_tickets SET used_at = NULL WHERE token_hash = ? AND file_id IS NULL`),
+      releaseClaimed: db.prepare('UPDATE upload_tickets SET used_at = NULL WHERE used_at IS NOT NULL AND file_id IS NULL'),
       complete: db.prepare(`UPDATE upload_tickets SET file_id = ? WHERE token_hash = ?`),
       byHash: db.prepare(`SELECT ${C} FROM upload_tickets WHERE token_hash = ?`),
       remove: db.prepare('DELETE FROM upload_tickets WHERE token_hash = ?'),
-      expiredChunked: db.prepare('SELECT token_hash FROM upload_tickets WHERE expires_at < ? AND total_bytes IS NOT NULL'),
-      purge: db.prepare(`DELETE FROM upload_tickets WHERE expires_at < ?`),
+      // A ticket claimed by an upload still running (used, no file yet) is left alone however long it takes; a crash cannot leave one, see releaseClaimed.
+      expiredChunked: db.prepare('SELECT token_hash FROM upload_tickets WHERE expires_at < ? AND total_bytes IS NOT NULL AND (used_at IS NULL OR file_id IS NOT NULL)'),
+      purge: db.prepare(`DELETE FROM upload_tickets WHERE expires_at < ? AND (used_at IS NULL OR file_id IS NOT NULL)`),
       chunkUpsert: db.prepare('INSERT INTO upload_chunks (token_hash, idx, size, sha256, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (token_hash, idx) DO UPDATE SET size = excluded.size, sha256 = excluded.sha256, created_at = excluded.created_at'),
       chunks: db.prepare('SELECT idx, size, sha256, created_at FROM upload_chunks WHERE token_hash = ? ORDER BY idx'),
+      chunkDelete: db.prepare('DELETE FROM upload_chunks WHERE token_hash = ? AND idx = ? AND sha256 = ?'),
+      stagedBytes: db.prepare('SELECT COALESCE(SUM(c.size), 0) AS n FROM upload_tickets t JOIN upload_chunks c ON c.token_hash = t.token_hash WHERE t.api_key_id = ?'),
       chunksDelete: db.prepare('DELETE FROM upload_chunks WHERE token_hash = ?'),
       openChunked: db.prepare('SELECT COUNT(*) AS n FROM upload_tickets WHERE total_bytes IS NOT NULL AND file_id IS NULL AND expires_at > ?'),
     };
@@ -89,11 +93,30 @@ export class TicketStore {
   }
 
   /**
+   * Release every ticket a request claimed but neither completed nor released: after a start, those
+   * are the ones a crash cut off. Only for the one serving process, before it takes requests.
+   * @returns {number}
+   */
+  releaseClaimed() {
+    return Number(this.stmt.releaseClaimed.run().changes);
+  }
+
+  /**
+   * The ticket produced its file: it is spent and its chunk rows go. Run in the transaction that
+   * creates the file (`FileStore#createFile`), so there is never a file whose ticket could make a second one.
    * @param {string} token
    * @param {string} fileId
    */
   complete(token, fileId) {
-    this.stmt.complete.run(fileId, TicketStore.hash(token));
+    const hash = TicketStore.hash(token);
+    this.stmt.complete.run(fileId, hash);
+    this.stmt.chunksDelete.run(hash);
+  }
+
+  /** Whether the ticket exists and has not produced its file yet. @param {string} tokenHash */
+  open(tokenHash) {
+    const row = /** @type {import('../types.js').TicketRow|undefined} */ (this.stmt.byHash.get(tokenHash));
+    return row !== undefined && row.file_id === null;
   }
 
   /** Drop a ticket and its chunk rows (an aborted chunked session). @param {string} tokenHash */
@@ -112,9 +135,14 @@ export class TicketStore {
     return /** @type {ChunkRow[]} */ (this.stmt.chunks.all(tokenHash));
   }
 
-  /** @param {string} tokenHash */
-  forgetChunks(tokenHash) {
-    this.stmt.chunksDelete.run(tokenHash);
+  /** Forget one chunk, unless it was replaced by another one meanwhile. @param {string} tokenHash @param {{ idx: number, sha256: string }} c */
+  forgetChunk(tokenHash, c) {
+    this.stmt.chunkDelete.run(tokenHash, c.idx, c.sha256);
+  }
+
+  /** Bytes of the chunks a key has sent to sessions that are not completed, expired ones included until maintenance removes them. @param {string} apiKeyId */
+  stagedBytes(apiKeyId) {
+    return Number(/** @type {{ n: number }} */ (this.stmt.stagedBytes.get(apiKeyId)).n);
   }
 
   /** Hashes of expired chunked sessions whose chunk files may still be on disk. @param {number} now @returns {string[]} */

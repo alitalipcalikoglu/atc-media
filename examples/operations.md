@@ -26,7 +26,7 @@ media_outbox{state="dead"} 0
 media_process_uptime_seconds 86400
 ```
 
-`media_chunked_uploads` counts open (not completed, not expired) chunked sessions; `media_outbox` appears only with `WEBHOOK_OUT_URL` set.
+`media_chunked_uploads` counts open (not completed, not expired) chunked sessions; `media_outbox` appears only with `WEBHOOK_OUT_URL` set. Alert on `media_outbox{state="dead"}` above 0 ([dead-events.md](dead-events.md)). `audit_forward_*` shows whether audit events reach the audit service.
 
 `media_files - media_blobs` is how many uploads were deduplicated.
 

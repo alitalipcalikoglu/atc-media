@@ -10,17 +10,17 @@ MIN_FREE_BYTES=2147483648                                      # refuse uploads 
 
 ## What counts
 
-The bytes of the live files a key owns. Each file counts its full size, also when its bytes are shared with another file (deduplication saves disk, it does not give anyone extra quota). Soft-deleted files stop counting at once. Image variants are not counted (they are derived and regenerable).
+The bytes of the live files a key owns. Each file counts its full size, also when its bytes are shared with another file (deduplication saves disk, it does not give anyone extra quota). Soft-deleted files stop counting at once. Chunks of open upload sessions count when the next chunk is checked, until the session is completed, aborted or swept after its expiry; `usedBytes` of `/v1/usage` shows files only. Image variants are not counted (they are derived and regenerable).
 
 ## What happens at the limit
 
-An upload that would take the key over its quota is refused while it streams (nothing is kept) with `507`:
+An upload that would take the key over its quota is refused (nothing is kept) with `507`, usually while it streams. Of several uploads running at the same time only those that fit together are stored:
 
 ```json
 { "error": { "code": "QUOTA_EXCEEDED", "message": "this upload would exceed the storage quota of 5368709120 bytes", "details": { "quotaBytes": 5368709120, "usedBytes": 5368000000 } } }
 ```
 
-`STORAGE_FULL` (also `507`) means the volume itself has less than `MIN_FREE_BYTES` free. Upload tickets are checked the same way when the browser uploads, not when the ticket is issued.
+`STORAGE_FULL` (also `507`) means the volume itself has less than `MIN_FREE_BYTES` free, or would have after this chunk or after assembling this session (which needs the file's size a second time until its chunks are removed). A plain upload ticket is checked when the browser uploads, not when it is issued; a chunked session when it is opened, on every chunk and on `complete`.
 
 ## Reading usage
 

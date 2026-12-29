@@ -1,15 +1,18 @@
 /** @typedef {{ files: number, blobs: number, tickets: number, uploads: number, trashReconciled: number, trashSkipped: number, trashErrors: number, quarantine: number }} PurgeResult */
 /** @typedef {PurgeResult & { errors: number }} MaintenanceResult errors: 1 when purge() itself threw (never happens today — purge() contains its own failures — kept so a caller never has to guess whether a result reflects a real run). */
 
-/** Periodic purge of soft-deleted files past the grace period, orphaned blobs, expired tickets and the chunks of expired upload sessions. */
+/** Periodic purge of soft-deleted files past the grace period, orphaned blobs, expired tickets, the chunks of expired upload sessions and old outbox rows. */
 export class Maintenance {
   static INTERVAL_MS = 3_600_000;
+  /** File events are kept this long after their delivery, or after their last failed attempt. */
+  static OUTBOX_RETENTION_MS = 7 * 86_400_000;
 
   /**
-   * @param {{ service: import('./domain/media-service.js').MediaService, log: import('./types.js').Logger }} deps
+   * @param {{ service: import('./domain/media-service.js').MediaService, log: import('./types.js').Logger, outbox?: import('./outbox.js').Outbox|null }} deps  Without an outbox (the manual run of another process) its rows wait for the service's own next pass.
    */
-  constructor({ service, log }) {
+  constructor({ service, log, outbox = null }) {
     this.service = service;
+    this.outbox = outbox;
     this.log = log;
     /** @type {NodeJS.Timeout|null} */
     this.timer = null;
@@ -53,6 +56,8 @@ export class Maintenance {
     this.running = (async () => {
       try {
         const r = await this.service.purge();
+        const events = this.outbox?.prune(startedAt - Maintenance.OUTBOX_RETENTION_MS) ?? 0;
+        if (events) this.log.info({ trigger, events }, 'old file events dropped');
         const durationMs = Date.now() - startedAt;
         if (trigger === 'manual' || r.files || r.blobs || r.tickets || r.uploads || r.trashReconciled || r.trashErrors || r.quarantine) {
           this.log.info({ trigger, durationMs, ...r }, 'maintenance run');

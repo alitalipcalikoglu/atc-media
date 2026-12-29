@@ -18,7 +18,7 @@ test('AuditClient: buffers, batches with idempotent ids, retries, drops rejected
   assert.deepEqual([calls.length, calls[0].url, calls[0].auth, calls[0].body.events.length, calls[2].body.events.length], [4, 'http://audit.test/v1/events/batch', `Bearer ${'a'.repeat(40)}`, 2, 2]);
   assert.equal(calls[0].body.events[0].id, calls[2].body.events[0].id, 'retries resend the same ids');
   assert.deepEqual([c.stats.sent, c.buffer.length, calls[3].body.events[0].action], [3, 0, 'x.three']);
-  const rejecting = new AuditClient({ target: { url: 'http://audit.test', apiKey: 'a'.repeat(40) }, logger: silent, fetch: async () => new Response('bad', { status: 400 }) });
+  const rejecting = new AuditClient({ target: { url: 'http://audit.test', apiKey: 'a'.repeat(40) }, logger: silent, fetch: async () => Response.json({ error: { code: 'VALIDATION_FAILED', message: 'bad' } }, { status: 400 }) });
   rejecting.record({ action: 'x.bad' });
   await rejecting.flush();
   assert.deepEqual([rejecting.stats.dropped, rejecting.buffer.length], [1, 0]);

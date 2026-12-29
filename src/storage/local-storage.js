@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
-import { link, lstat, mkdir, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { Storage, UploadError } from './storage.js';
+import { ChunkRejectedError, DamagedChunkError, Storage, UploadError } from './storage.js';
 import { TypeSniffer } from './type-sniffer.js';
 
 export { UploadError };
@@ -13,6 +13,7 @@ export { UploadError };
 /** @typedef {import('./storage.js').ObjectKey} ObjectKey */
 /** @typedef {import('./storage.js').TempKey} TempKey */
 /** @typedef {import('./storage.js').Received} Received */
+/** @typedef {import('./storage.js').ChunkRef} ChunkRef */
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const VARIANT_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
@@ -103,7 +104,7 @@ export class LocalStorage extends Storage {
       },
     });
     try {
-      await pipeline(source, meter, createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 }));
+      await pipeline(source, meter, createWriteStream(tmpPath, { flags: 'wx', mode: 0o600, flush: true }));
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
       if (err instanceof UploadError) throw err;
@@ -130,6 +131,10 @@ export class LocalStorage extends Storage {
    * purge (see docs/READINESS.md "Purge/upload race"). The caller owns `discard(tempKey)` once
    * it's actually done with it, on every path (this is why `MediaService.upload`'s `catch` always
    * discards, unconditionally).
+   *
+   * The bytes were flushed when the temp file was written; here the directory entries are, all the
+   * way up to `objects/` because the shard folders may be new. Also on the dedup path: the upload
+   * that linked the object may not have got that far yet, and this caller records a file either way.
    * @param {TempKey} tempKey
    * @param {StorageKey} key
    * @returns {Promise<boolean>}
@@ -138,14 +143,22 @@ export class LocalStorage extends Storage {
     const dest = this.#path(key);
     const src = this.#path(tempKey);
     await mkdir(dirname(dest), { recursive: true });
+    let stored = true;
     try {
       await link(src, dest);
     } catch (err) {
       if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST') throw err;
-      return false;
+      stored = false;
     }
-    await unlink(src);
-    return true;
+    for (let dir = dirname(dest); dir !== join(this.dataDir) && dir !== dirname(dir); dir = dirname(dir)) await this.syncDir(dir);
+    if (stored) await unlink(src);
+    return stored;
+  }
+
+  /** Flush a directory, so entries created in it survive a power loss. @param {string} dir */
+  async syncDir(dir) {
+    const handle = await open(dir, 'r');
+    try { await handle.sync(); } finally { await handle.close(); }
   }
 
   /**
@@ -156,7 +169,7 @@ export class LocalStorage extends Storage {
     const dest = this.#path(key);
     const tmp = this.#path(this.tempKey());
     await mkdir(dirname(dest), { recursive: true });
-    await pipeline([data], createWriteStream(tmp, { flags: 'wx', mode: 0o600 }));
+    await pipeline([data], createWriteStream(tmp, { flags: 'wx', mode: 0o600, flush: true }));
     await rename(tmp, dest);
   }
 
@@ -327,8 +340,8 @@ export class LocalStorage extends Storage {
     return { reconciled, skipped, errors };
   }
 
-  /** @param {string} uploadId @param {number} index @param {NodeJS.ReadableStream} source @param {{ maxBytes: number }} o */
-  async writeChunk(uploadId, index, source, { maxBytes }) {
+  /** @param {string} uploadId @param {number} index @param {NodeJS.ReadableStream} source @param {{ size: number, sha256?: string }} expected */
+  async writeChunk(uploadId, index, source, expected) {
     const dir = this.#chunkDir(uploadId);
     const final = this.#chunkPath(uploadId, index);
     const part = `${final}.${randomUUID()}.part`;
@@ -341,30 +354,48 @@ export class LocalStorage extends Storage {
     const meter = new Transform({
       transform(chunk, _enc, cb) {
         size += chunk.length;
-        if (size > maxBytes) return size > maxBytes + LocalStorage.OVERSHOOT_BYTES ? cb(new UploadError('TOO_LARGE', `chunk exceeds ${maxBytes} bytes`)) : cb();
+        if (size > expected.size) return size > expected.size + LocalStorage.OVERSHOOT_BYTES ? cb(new ChunkRejectedError('WRONG_SIZE', `chunk exceeds ${expected.size} bytes`, { size: null, sha256: null })) : cb();
         hash.update(chunk);
         cb(null, chunk);
       },
     });
     try {
-      await pipeline(source, meter, createWriteStream(part, { flags: 'wx', mode: 0o600 }));
-      if (size > maxBytes) throw new UploadError('TOO_LARGE', `chunk exceeds ${maxBytes} bytes`);
+      await pipeline(source, meter, createWriteStream(part, { flags: 'wx', mode: 0o600, flush: true }));
       if (size === 0) throw new UploadError('EMPTY', 'chunk is empty');
+      if (size !== expected.size) throw new ChunkRejectedError('WRONG_SIZE', `chunk has ${size} bytes, not ${expected.size}`, { size, sha256: null });
+      const sha256 = hash.digest('hex');
+      if (expected.sha256 !== undefined && expected.sha256 !== sha256) throw new ChunkRejectedError('WRONG_CHECKSUM', `chunk has sha256 ${sha256}, not ${expected.sha256}`, { size, sha256 });
       await rename(part, final);
+      return { size, sha256 };
     } catch (err) {
       await unlink(part).catch(() => {});
       if (err instanceof UploadError) throw err;
       throw new UploadError('STREAM_ERROR', `upload interrupted: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return { size, sha256: hash.digest('hex') };
   }
 
-  /** @param {string} uploadId @param {number} count */
-  assembleChunks(uploadId, count) {
-    const paths = Array.from({ length: count }, (_, i) => this.#chunkPath(uploadId, i));
-    return Readable.from((async function* () {
-      for (const p of paths) yield* createReadStream(p);
-    })());
+  /** @param {string} uploadId @param {ChunkRef[]} chunks */
+  assembleChunks(uploadId, chunks) {
+    return Readable.from(LocalStorage.#checkedChunks(chunks.map((chunk) => ({ chunk, path: this.#chunkPath(uploadId, chunk.idx) }))));
+  }
+
+  /** @param {{ chunk: ChunkRef, path: string }[]} parts */
+  static async *#checkedChunks(parts) {
+    for (const { chunk, path } of parts) {
+      const hash = createHash('sha256');
+      let size = 0;
+      try {
+        for await (const bytes of createReadStream(path)) {
+          size += bytes.length;
+          hash.update(bytes);
+          yield bytes;
+        }
+      } catch (err) {
+        if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') throw new DamagedChunkError(chunk, 'is gone');
+        throw err;
+      }
+      if (size !== chunk.size || hash.digest('hex') !== chunk.sha256) throw new DamagedChunkError(chunk, 'does not match its recorded size and checksum');
+    }
   }
 
   /** @param {string} uploadId */

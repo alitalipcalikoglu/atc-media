@@ -31,7 +31,8 @@ Subscribers register with atc-webhook-out for the event types they want (`POST /
 
 ## Guarantees
 
+- Without `WEBHOOK_OUT_URL` no event is written. Switching it off later keeps undelivered events 7 days, then drops them.
 - The event row is written in the same database transaction as the change (`FileStore` does both), so there is never a change without its event or an event without its change.
 - Delivery is at least once, roughly in order: a background pass every 2 seconds sends due events oldest first with `Idempotency-Key: atc-media:<seq>`, so atc-webhook-out fans out a retried event once. A failed event backs off (1 s doubling, capped at 10 minutes) and gives up after 20 attempts; it delays later events only until the next pass.
-- `media_outbox{state="pending"}` and `media_outbox{state="dead"}` on `/metrics` show the backlog and the given-up events. Delivered rows are kept 7 days.
+- `media_outbox{state="pending"}` and `media_outbox{state="dead"}` on `/metrics` show the backlog and the given-up events. Delivered and dead rows are kept 7 days; [dead-events.md](dead-events.md) shows how to see and resend the dead ones.
 - Shutdown waits for the pass in flight (`WEBHOOK_OUT_TIMEOUT_MS` is part of the force-exit budget).

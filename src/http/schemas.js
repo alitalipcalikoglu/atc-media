@@ -37,6 +37,12 @@ export class Schemas {
   static deleteQuery = { type: 'object', additionalProperties: false, properties: { permanent: { type: 'string', enum: ['true', 'false'] } } };
   static quarantineParams = { type: 'object', properties: { id: { type: 'string', pattern: Ids.pattern('qua') } }, required: ['id'] };
   static quarantineQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', maxLength: 512 } } };
+  static deadQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 512 } } };
+  /** Exactly one of `seqs` and `all: true`. */
+  static requeue = {
+    type: 'object', additionalProperties: false, minProperties: 1, maxProperties: 1,
+    properties: { seqs: { type: 'array', minItems: 1, maxItems: 500, uniqueItems: true, items: { type: 'integer', minimum: 1 } }, all: { type: 'boolean', const: true } },
+  };
   static signQuery = { type: 'object', additionalProperties: false, properties: { ttl: { type: 'string', pattern: '^[1-9]\\d{0,6}$' } } };
 
   static ticketBody = {

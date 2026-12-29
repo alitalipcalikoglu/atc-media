@@ -74,14 +74,16 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 | POST | `/v1/files/:id/urls?ttl=` | API key | Fresh URLs (signed for private files, `ttl` seconds, max 7 days). |
 | POST | `/v1/uploads` | API key | Create an upload ticket `{ visibility?, maxBytes?, allowedTypes?, name?, tags? }` → `{ token, uploadUrl, method: "PUT", expiresAt, maxBytes, allowedTypes, chunked: null }`. With `totalBytes` (and optional `chunkSize`) the ticket is a chunked session and `chunked` carries `{ totalBytes, chunkSize, chunkCount }`; limit and quota are checked here. |
 | PUT | `/v1/uploads/:token?name=` | ticket | Direct upload from a browser. Single use, constrained by the ticket. `201` with `file`. |
-| PUT | `/v1/uploads/:token/chunks/:index` | ticket | One chunk of a session (exactly `chunkSize` bytes except the last; optional `X-Chunk-Sha256`). Any order, re-sendable. Answers the session with `received`. |
+| PUT | `/v1/uploads/:token/chunks/:index` | ticket | One chunk of a session (exactly `chunkSize` bytes except the last; optional `X-Chunk-Sha256`). Any order, re-sendable; a refused chunk leaves the stored one alone. Answers the session with `received`. |
 | GET / DELETE | `/v1/uploads/:token` | ticket | Session status (`received`, `complete`) to resume after a drop; abort (chunks removed now). |
-| POST | `/v1/uploads/:token/complete?name=` | ticket | Assemble the chunks through the normal upload pipeline. `201` with `file`; `409 UPLOAD_INCOMPLETE` lists missing indexes. |
+| POST | `/v1/uploads/:token/complete?name=` | ticket | Assemble the chunks through the normal upload pipeline. `201` with `file`; `409 UPLOAD_INCOMPLETE` lists missing indexes, a chunk found damaged on disk included. |
 | GET / HEAD | `/files/:id/original` | public or `exp`+`sig` | The stored bytes. |
 | GET / HEAD | `/files/:id/:variant` | public or `exp`+`sig` | Image variant as WebP. |
 | GET | `/v1/quarantine?limit=&cursor=` | admin key | Uploads the virus scan rejected: `{ items: [{ id, owner, name, mime, size, sha256, signature, createdAt }], nextCursor }`. |
 | DELETE | `/v1/quarantine/:id` | admin key | Remove one quarantined upload and its bytes (`204`). |
-| GET | `/metrics` | API key | Prometheus text: files, blobs, bytes, uploads, downloads, open chunked sessions, event outbox. |
+| GET | `/v1/outbox/dead?limit=&cursor=` | admin key | File events that used up their 20 delivery attempts, newest first. |
+| POST | `/v1/outbox/dead/requeue` | admin key | Give dead events new attempts: `{ seqs: [..] }` or `{ all: true }` → `{ requeued }`. |
+| GET | `/metrics` | API key | Prometheus text: files, blobs, bytes, uploads, downloads, open chunked sessions, event outbox, audit forwarding (`audit_forward_*`). |
 
 `file` shape: `{ id, name, mime, size, width, height, sha256, visibility, owner, tags, createdAt, deletedAt, urls: { original, thumb, … } }` where each url is `{ url, expiresAt }` (`expiresAt` null for public files); `tags` is sorted, at most 20 of 1..40 characters each.
 
@@ -107,7 +109,7 @@ Browser upload without proxying through your backend:
 
 Private file for a signed-in user: backend calls `POST /v1/files/:id/urls?ttl=300` and embeds `urls.medium.url` in the page.
 
-Large or unreliable upload: `POST /v1/uploads` with `totalBytes`, then `PUT …/chunks/:index` for every chunk (parallel, any order, re-send what failed), `GET …` to see what arrived after a drop, `POST …/complete`. See [examples/chunked-uploads.md](examples/chunked-uploads.md).
+Large or unreliable upload: `POST /v1/uploads` with `totalBytes`, then `PUT …/chunks/:index` for every chunk (parallel, any order, re-send what failed; a failed re-send never harms the chunk already stored), `GET …` to see what arrived after a drop, `POST …/complete`. See [examples/chunked-uploads.md](examples/chunked-uploads.md).
 
 ## Examples
 
@@ -155,13 +157,14 @@ still in the wild was generated.
 ## Security notes
 
 - API keys compared in constant time; per-key rate limit; unknown query fields rejected.
-- Storage quotas: `KEY_QUOTA_BYTES=id:bytes,…` and `DEFAULT_QUOTA_BYTES` cap the bytes of live files a key may own (`507 QUOTA_EXCEEDED`; deleting a file frees its quota at once); `MIN_FREE_BYTES` refuses uploads (`507 STORAGE_FULL`) while the data volume is nearly full; `GET /v1/usage` shows a key its own usage. See [examples/quotas.md](examples/quotas.md).
+- Storage quotas: `KEY_QUOTA_BYTES=id:bytes,…` and `DEFAULT_QUOTA_BYTES` cap the bytes of live files a key may own (`507 QUOTA_EXCEEDED`; deleting a file frees its quota at once); concurrent uploads are counted together, and chunks count while their session is open; `MIN_FREE_BYTES` refuses uploads (`507 STORAGE_FULL`) while the data volume is nearly full; `GET /v1/usage` shows a key its own usage. See [examples/quotas.md](examples/quotas.md).
+- Stored means durable: content and directory entries are flushed to the device before the file is recorded, and a file, the use of its ticket and its event are one transaction.
 - Upload limits: `MAX_UPLOAD_BYTES` enforced while streaming (the connection is cut, nothing is kept), `MAX_IMAGE_PIXELS` before any decode. `KEY_MAX_UPLOAD_BYTES=id:bytes,…` gives one API key its own limit above or below the default (the stack gives the backup service 1 GiB so database copies fit); tickets and uploads of that key are checked against it.
 - Only sniffed, allow-listed types are stored. SVG is off by default (scriptable); if enabled it is served as an attachment inside a sandboxed CSP.
 - Re-encoding images removes metadata (location, device, author) and neutralises polyglot payloads.
 - Names are sanitised (no path separators, control characters or quotes), length-capped, and get the real extension. `Content-Disposition` carries an ASCII fallback plus RFC 6266 `filename*`.
 - Signed URLs use HMAC-SHA256 with constant-time verification; expiry is part of the signed data.
-- Upload tickets are single use, expire, are stored hashed, and carry their own type and size limits; a failed upload releases the ticket so the client can retry. A chunked session is a ticket with a fixed size: limit and quota are checked when it is created, every chunk is size-checked while streaming and stored under the token's hash (the token never touches the disk), and the assembled file goes through the full upload pipeline, so a session cannot bypass any check a direct upload faces.
+- Upload tickets are single use, expire, are stored hashed, and carry their own type and size limits; a failed upload releases the ticket so the client can retry. A chunked session is a ticket with a fixed size: limit and quota are checked when it is created, every chunk is checked against the plan, its checksum, the quota and the free space before it is stored under the token's hash (the token never touches the disk), and the assembled file goes through the full upload pipeline, so a session cannot bypass any check a direct upload faces.
 - `DELETE …?permanent=true` is the one irreversible route; it needs the `admin` role and its own audit action, and it is excluded from the platform's MCP tools.
 - Temp files live under the data directory with mode 0600 and are wiped on start.
 - Container runs as the unprivileged `node` user.
@@ -176,7 +179,8 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Config`, `VariantPreset` | `src/config.js` | Validated environment, preset parsing |
 | `Database` | `src/db.js` | SQLite connection, migrations, transactions |
 | `FileStore`, `TicketStore` | `src/store/` | Blobs, files, tags, search; upload tickets and chunked sessions; `FileStore`'s two-phase mark/finalize purge protocol (Stage 8.1) closes the purge-vs-concurrent-upload race — see `docs/READINESS.md`; every file change writes its event to the outbox in the same transaction |
-| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | File events: durable rows, at-least-once delivery to atc-webhook-out with backoff and idempotency keys |
+| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | File events: durable rows, at-least-once delivery to atc-webhook-out with backoff and idempotency keys; dead events are listed, requeued and pruned |
+| `QuotaReservations` | `src/domain/quota-reservations.js` | Bytes held by running uploads, so concurrent ones cannot pass the quota together |
 | `Tags` | `src/domain/tags.js` | Tag shape and normalisation (20 x 40 characters, no commas) |
 | `Storage` | `src/storage/storage.js` | The storage contract (Stage 8) — `prepare`/`check`/`tempKey`/`writeTemp`/`commit`/`writeAtomic`/`exists`/`open`/`stat`/`localPath`/`remove`/`discard`, plus `writeChunk`/`assembleChunks`/`discardChunks` for sessions — everything `MediaService` depends on; a filesystem path never crosses it except through the explicit, nullable `localPath` escape hatch |
 | `LocalStorage`, `TypeSniffer` | `src/storage/` | The only `Storage` implementation today; content-addressed objects, hashed streaming receive, magic bytes |
@@ -201,7 +205,7 @@ With `AUDIT_URL` and `AUDIT_API_KEY` set, every completed write request is forwa
 
 ## File events
 
-With `WEBHOOK_OUT_URL` and `WEBHOOK_OUT_API_KEY` set, every file change (`file.created`, `file.updated`, `file.deleted`, `file.restored`, `file.purged`) is written to an outbox table in the same transaction as the change and delivered to atc-webhook-out at least once, in order, with an idempotency key per event; subscribers register there. See [examples/file-events.md](examples/file-events.md).
+With `WEBHOOK_OUT_URL` and `WEBHOOK_OUT_API_KEY` set, every file change (`file.created`, `file.updated`, `file.deleted`, `file.restored`, `file.purged`) is written to an outbox table in the same transaction as the change and delivered to atc-webhook-out at least once, in order, with an idempotency key per event; subscribers register there. Events that fail 20 times are dead: see and resend them with [examples/dead-events.md](examples/dead-events.md). See [examples/file-events.md](examples/file-events.md).
 
 ## Scaling model
 

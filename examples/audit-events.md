@@ -7,7 +7,7 @@ AUDIT_URL=http://10.0.0.5:3005
 AUDIT_API_KEY=<the media key from AUDIT_API_KEYS, role write>
 ```
 
-The key id becomes the event `source` on the audit side. Events are buffered in memory (up to 5 000), flushed every 2 seconds in batches of 200, retried with backoff and idempotent ids, and dropped with a log line when the audit service rejects them. A request is never slowed down or failed by auditing.
+The key id becomes the event `source` on the audit side. Events are buffered in memory (up to 5 000), flushed every 2 seconds in batches of 200, retried with backoff and idempotent ids, and kept while the audit service refuses the key or cannot be reached; only events it finds invalid are dropped, with a log line. A request is never slowed down or failed by auditing.
 
 ## Actions
 
@@ -22,6 +22,7 @@ One event per completed write request, `outcome: "success"` for 2xx, `outcome: "
 | `atc-media.file.restore` | `POST /v1/files/:id/restore` |
 | `atc-media.upload.ticket` | `POST /v1/uploads` (`meta.chunked` carries the chunk plan of a session) |
 | `atc-media.quarantine.delete` | `DELETE /v1/quarantine/:id` |
+| `atc-media.outbox.requeue` | `POST /v1/outbox/dead/requeue` (`meta`: `seqs` or `all`, `requeued`) |
 
 For `atc-media.upload.ticket` the target is `{ type: "ticket", id: <sha256 hex of the token> }`, the same hash the ticket is stored under. The plaintext token is never forwarded. The ticket-credential routes (`PUT /v1/uploads/:token`, the chunk, complete and abort routes) have no API key and therefore no actor; they are not audit events. The file they create is visible through its `file.created` event ([file-events.md](file-events.md)) and the audit trail of the ticket that allowed it.
 

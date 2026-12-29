@@ -35,7 +35,7 @@ for (let i = 0; i < chunked.chunkCount; i++) {
 await Promise.all(jobs);
 ```
 
-Optionally send `X-Chunk-Sha256: <hex>`; the chunk is refused with `400 CHUNK_CHECKSUM_MISMATCH` when the bytes that arrived hash differently. Every chunk answer carries the session, including the ascending `received` list:
+Optionally send `X-Chunk-Sha256: <hex>`; the chunk is refused with `400 CHUNK_CHECKSUM_MISMATCH` when the bytes that arrived hash differently. Size and checksum are verified before the chunk is stored, so a refused or interrupted re-send leaves the chunk that was there. Chunks of open sessions count against the key's quota: `507 QUOTA_EXCEEDED` (or `STORAGE_FULL`) on a chunk stores nothing. Every chunk answer carries the session, including the ascending `received` list:
 
 ```json
 { "upload": { "totalBytes": 629145600, "chunkSize": 8388608, "chunkCount": 75, "received": [0, 1, 2, 7], "complete": false,
@@ -60,7 +60,7 @@ The chunks are streamed in order through the same pipeline as a direct upload: t
 
 | Status | Meaning | What to do |
 |---|---|---|
-| 409 `UPLOAD_INCOMPLETE` | `details.missing` lists indexes (up to 100) | Send them, complete again |
+| 409 `UPLOAD_INCOMPLETE` | `details.missing` lists indexes (up to 100): never sent, or found damaged or lost on disk while assembling (every chunk is checked against its recorded checksum) | Send them, complete again |
 | 415 / 413 / 422 | Type, size or image problem with the assembled file | The ticket is released and the chunks kept; fix the input or abort |
 | 503 `SCAN_UNAVAILABLE` | clamd unreachable | Retry `complete` later; nothing has to be re-sent |
 | 401 `INVALID_TICKET` | Completed, aborted or expired | Open a new session |
@@ -75,7 +75,8 @@ Removes the chunks now. Without it the hourly maintenance removes the chunks of 
 
 ## Rules in one place
 
-- Wrong chunk length: `400 CHUNK_SIZE_MISMATCH` with `details.expectedBytes`. A chunk shorter than planned discards the session's chunks (they can no longer line up); one longer than planned is drained up to 1 MiB past the limit and refused, beyond that the stream is cut.
+- Wrong chunk length: `400 CHUNK_SIZE_MISMATCH` with `details.expectedBytes`. A chunk longer than planned is drained up to 1 MiB past the limit and refused, beyond that the stream is cut.
+- A service that crashes during `complete` releases the session at its next start: complete again, nothing has to be re-sent. A file that was stored has always used its session up.
 - Index past the plan: `400 INVALID_ARGUMENT`.
 - A plain ticket on the session routes: `400 NOT_CHUNKED`; a session on the plain `PUT /v1/uploads/:token`: `400 INVALID_ARGUMENT`.
 - Chunks live under `DATA_DIR/uploads/<sha256 of the token>/<index>`; the token itself is never written to disk.

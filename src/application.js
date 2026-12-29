@@ -19,8 +19,6 @@ import { VirusScanner } from './storage/virus-scanner.js';
 export class Application {
   /** How often due file events are delivered to atc-webhook-out. */
   static PUBLISH_MS = 2_000;
-  /** Delivered outbox rows are kept this long for inspection. */
-  static OUTBOX_RETENTION_MS = 7 * 86_400_000;
 
   /** @param {Config} config */
   constructor(config) {
@@ -29,7 +27,7 @@ export class Application {
     this.audit = new AuditClient({ target: config.audit });
     this.db = new Database(config.dbPath, { backupDir: config.dbBackupDir });
     // File events are written in the same transaction as the file change; without WEBHOOK_OUT_URL nothing is recorded.
-    this.outbox = config.webhookOut ? new Outbox(this.db) : null;
+    this.outbox = new Outbox(this.db, { enabled: config.webhookOut !== null });
     this.publisher = config.webhookOut ? new WebhookPublisher(config.webhookOut) : null;
     this.files = new FileStore(this.db, { outbox: this.outbox });
     this.tickets = new TicketStore(this.db);
@@ -85,7 +83,8 @@ export class Application {
     const app = await new MediaApi({ config, audit: this.audit, service, db: this.db, files: this.files, tickets: this.tickets, outbox: this.outbox, version: this.version }).build();
     this.app = app;
     service.log = app.log.child({ component: 'atc-media' });
-    this.maintenance = new Maintenance({ service, log: app.log.child({ component: 'maintenance' }) });
+    service.recover();
+    this.maintenance = new Maintenance({ service, outbox: this.outbox, log: app.log.child({ component: 'maintenance' }) });
     const { shutdown } = Lifecycle.install({
       // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.
       forceExitMs: config.forceExitMs,
@@ -111,18 +110,17 @@ export class Application {
 
   /**
    * Deliver due file events every `PUBLISH_MS`; one pass at a time, the in-flight pass awaited at
-   * shutdown. Delivered rows older than `OUTBOX_RETENTION_MS` are pruned on each pass.
+   * shutdown.
    * @param {import('./types.js').Logger} log
    */
   #startPublisher(log) {
     const { outbox, publisher } = this;
-    if (!outbox || !publisher) return;
+    if (!publisher) return;
     let busy = false;
     const publish = () => {
       if (busy) return;
       busy = true;
-      this.publishing = outbox.publishDue(publisher, log)
-        .then(() => { outbox.prune(Date.now() - Application.OUTBOX_RETENTION_MS); })
+      this.publishing = outbox.publishDue(publisher, log).then(() => {})
         .catch((err) => log.error({ err }, 'outbox delivery failed'))
         .finally(() => { busy = false; });
     };

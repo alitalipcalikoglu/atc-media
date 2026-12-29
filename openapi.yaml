@@ -39,7 +39,7 @@ tags:
   - name: Delivery
     description: Public or signature-gated byte delivery, with conditional and range-request support.
   - name: Operations
-    description: Liveness/readiness/info/metrics, uniform across every atc-web service.
+    description: Liveness/readiness/info/metrics, uniform across every atc-web service, and file events that used up their delivery attempts.
 paths:
   /openapi.yaml:
     get:
@@ -636,6 +636,80 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
 
+  /v1/outbox/dead:
+    get:
+      operationId: atc-media.outbox.listDead
+      tags: [Operations]
+      summary: File events that used up their attempts (admin key)
+      description: Events for atc-webhook-out that failed 20 times; kept for 7 days after the last attempt.
+      security:
+        - ApiKeyAuth: []
+      x-stack-visibility: authenticated
+      parameters:
+        - { name: limit, in: query, required: false, description: "Page size, 1-100. Default 50.", schema: { type: string, pattern: '^([1-9]|[1-9][0-9]|100)$' } }
+        - { name: cursor, in: query, required: false, description: Opaque `nextCursor` from the previous page., schema: { type: string, maxLength: 512 } }
+      responses:
+        '200':
+          description: Newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/DeadEvent' } }
+                  nextCursor: { type: [string, 'null'], description: Opaque cursor for the next page, or null on the last page. }
+        '400':
+          description: "`VALIDATION_FAILED` (malformed query) or `INVALID_CURSOR` (a `cursor` this list did not issue)."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/outbox/dead/requeue:
+    post:
+      operationId: atc-media.outbox.requeueDead
+      tags: [Operations]
+      summary: Give dead file events a new set of attempts (admin key)
+      description: 'Send either `seqs` or `all: true`. The idempotency key towards atc-webhook-out stays the same, so an event it did get is not fanned out twice. A `seq` that is not dead is skipped, so repeating the call is harmless.'
+      security:
+        - ApiKeyAuth: []
+      x-stack-visibility: authenticated
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              maxProperties: 1
+              properties:
+                seqs: { type: array, minItems: 1, maxItems: 500, uniqueItems: true, items: { type: integer, minimum: 1 } }
+                all: { type: boolean, const: true }
+      responses:
+        '200':
+          description: How many dead events were queued again.
+          content:
+            application/json:
+              schema: { type: object, required: [requeued], properties: { requeued: { type: integer } } }
+        '400':
+          description: "`VALIDATION_FAILED`."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
   /v1/uploads/{token}:
     put:
       operationId: atc-media.files.uploadTicketed
@@ -774,7 +848,8 @@ paths:
         last one is the remainder (`totalBytes - chunkSize * (chunkCount - 1)`). Chunks may arrive
         in any order and in parallel; re-sending an index replaces the earlier chunk, so a lost
         response is simply retried. An optional `X-Chunk-Sha256` header is verified before the
-        chunk counts as received. A chunk of the wrong length is refused with a clean
+        chunk is stored: a refused chunk leaves the one stored earlier under its index, and every
+        other chunk, as they were. Chunks of open sessions count against the key's quota. A chunk of the wrong length is refused with a clean
         `400 CHUNK_SIZE_MISMATCH` (the excess is drained up to 1 MiB past the limit, then the
         stream is cut).
       security: []
@@ -819,6 +894,11 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '401':
           $ref: '#/components/responses/InvalidTicket'
+        '507':
+          description: "`QUOTA_EXCEEDED` (the key's files plus the chunks of its open sessions) or `STORAGE_FULL`. Nothing was stored."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
   /v1/uploads/{token}/complete:
     post:
@@ -830,7 +910,8 @@ paths:
         type sniffing, the ticket's `allowedTypes`, virus scan, image normalisation, quota. On
         success the session is consumed and its chunks removed; on failure the ticket is released
         and the chunks stay until the session expires, so a transient `SCAN_UNAVAILABLE` is simply
-        retried. Same `name`/`X-File-Name` resolution as the single `PUT`.
+        retried. Every chunk is checked against the checksum recorded when it arrived; one that no
+        longer matches is named in `409 UPLOAD_INCOMPLETE` and only it has to be sent again. Same `name`/`X-File-Name` resolution as the single `PUT`.
       security: []
       x-stack-visibility: public
       parameters:
@@ -859,7 +940,7 @@ paths:
         '401':
           $ref: '#/components/responses/InvalidTicket'
         '409':
-          description: "`UPLOAD_INCOMPLETE` — chunks are still missing; `details.missing` lists up to 100 indexes."
+          description: "`UPLOAD_INCOMPLETE` — chunks are still missing, or one was found damaged on disk; `details.missing` lists up to 100 indexes."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -1206,6 +1287,17 @@ components:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
   schemas:
+    DeadEvent:
+      type: object
+      required: [seq, type, data, attempts, lastError, createdAt, deadAt]
+      properties:
+        seq: { type: integer }
+        type: { type: string, enum: [file.created, file.updated, file.deleted, file.restored, file.purged] }
+        data: { type: object }
+        attempts: { type: integer }
+        lastError: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        deadAt: { type: string, format: date-time }
     ErrorEnvelope:
       type: object
       required: [error]

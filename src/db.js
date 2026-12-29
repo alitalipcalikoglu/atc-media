@@ -108,5 +108,16 @@ export class Database extends CoreDatabase {
     );
     CREATE INDEX outbox_due ON outbox (sent_at, next_at);
     `,
+    // 5: v1.45. Events that used up their attempts are marked, so they can be listed, requeued and
+    // pruned; the staged chunks of one key are summed for its quota through its tickets.
+    `
+    ALTER TABLE outbox ADD COLUMN dead_at INTEGER;
+    UPDATE outbox SET dead_at = next_at WHERE sent_at IS NULL AND attempts >= 20;
+    DROP INDEX outbox_due;
+    CREATE INDEX outbox_due ON outbox (next_at) WHERE sent_at IS NULL AND dead_at IS NULL;
+    CREATE INDEX outbox_dead ON outbox (dead_at) WHERE dead_at IS NOT NULL;
+    CREATE INDEX outbox_sent ON outbox (sent_at) WHERE sent_at IS NOT NULL;
+    CREATE INDEX upload_tickets_key ON upload_tickets (api_key_id);
+    `,
   ];
 }

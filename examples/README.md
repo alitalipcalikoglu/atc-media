@@ -17,6 +17,7 @@ Scenario-driven walkthroughs of every feature. Requests to `/v1/*` need `Authori
 | [Operations](operations.md) | Health, readiness, metrics, environment, PM2, Docker, backups |
 | [Audit events](audit-events.md) | Which write actions are forwarded to the audit service, event shape, configuration |
 | [File events](file-events.md) | `file.created|updated|deleted|restored|purged` to atc-webhook-out, delivery guarantees |
+| [Dead events](dead-events.md) | Listing and requeuing file events that used up their delivery attempts |
 
 Set up once:
 

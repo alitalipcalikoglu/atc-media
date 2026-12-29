@@ -93,15 +93,17 @@ export class FileStore {
    * Register a blob (no-op if already present) and a file pointing at it.
    * @param {{ apiKeyId: string, blob: Omit<BlobRow, 'created_at'>, name: string, visibility: Visibility, tags?: string[] }} input
    * @param {number} [now]
+   * @param {(fileId: string) => void} [within]  More writes for the same transaction (the ticket the file consumes).
    * @returns {FileRecord}
    */
-  createFile({ apiKeyId, blob, name, visibility, tags = [] }, now = Date.now()) {
+  createFile({ apiKeyId, blob, name, visibility, tags = [] }, now = Date.now(), within) {
     const id = Ids.create('fil');
     return this.db.transaction(() => {
       this.stmt.blobUpsert.run(blob.sha256, blob.size, blob.mime, blob.width, blob.height, now);
       this.stmt.fileInsert.run(id, apiKeyId, blob.sha256, name, name.toLowerCase(), visibility, now);
       for (const tag of tags) this.stmt.tagInsert.run(id, tag);
       const record = /** @type {FileRecord} */ (this.stmt.fileById.get(id));
+      within?.(id);
       this.#event('file.created', record, now);
       return record;
     });

@@ -7,7 +7,7 @@
 
 export class UploadError extends Error {
   /**
-   * @param {'TOO_LARGE'|'EMPTY'|'STREAM_ERROR'} code
+   * @param {'TOO_LARGE'|'EMPTY'|'STREAM_ERROR'|'WRONG_SIZE'|'WRONG_CHECKSUM'|'DAMAGED_CHUNK'} code
    * @param {string} message
    */
   constructor(code, message) {
@@ -16,6 +16,28 @@ export class UploadError extends Error {
     this.code = code;
   }
 }
+
+/** A chunk that did not arrive as announced; whatever was stored under its index before is untouched. */
+export class ChunkRejectedError extends UploadError {
+  /** @param {'WRONG_SIZE'|'WRONG_CHECKSUM'} code @param {string} message @param {{ size: number|null, sha256: string|null }} received null: not known, the stream was cut off. */
+  constructor(code, message, received) {
+    super(code, message);
+    this.name = 'ChunkRejectedError';
+    this.received = received;
+  }
+}
+
+/** A stored chunk is gone or no longer has the size and SHA-256 it was recorded with. */
+export class DamagedChunkError extends UploadError {
+  /** @param {ChunkRef} chunk @param {string} reason */
+  constructor(chunk, reason) {
+    super('DAMAGED_CHUNK', `chunk ${chunk.idx} ${reason}`);
+    this.name = 'DamagedChunkError';
+    this.chunk = chunk;
+  }
+}
+
+/** @typedef {{ idx: number, size: number, sha256: string }} ChunkRef  A stored chunk and what it must contain. */
 
 /**
  * @typedef {object} Received
@@ -73,7 +95,8 @@ export class Storage {
   /**
    * Stream an upload into a new temp entry while hashing, counting and capturing the head bytes
    * for type sniffing. Rejects with {@link UploadError} and leaves nothing behind when the limit
-   * is exceeded, the stream is empty, or it fails partway.
+   * is exceeded, the stream is empty, or it fails partway. The content is durable (flushed to the
+   * device) when this resolves.
    * @param {NodeJS.ReadableStream} source
    * @param {{ maxBytes: number }} o
    * @returns {Promise<Received>}
@@ -88,7 +111,8 @@ export class Storage {
    * needs to know may re-`commit()` from the same temp entry again later (e.g. `MediaService`'s
    * purge-race self-heal: the "already there" content it deduped against may have been removed by
    * a stale purge in between, and `commit()` is safe to retry, being atomic). Either way, the
-   * caller owns `discard(tempKey)` once it's genuinely done with it.
+   * caller owns `discard(tempKey)` once it's genuinely done with it. The entry is durable when this
+   * resolves, on both paths: the caller writes the record that points at it next.
    * @param {TempKey} tempKey
    * @param {StorageKey} key
    * @returns {Promise<boolean>} true when new content was stored, false when deduped.
@@ -239,28 +263,31 @@ export class Storage {
   }
 
   /**
-   * Receive one chunk of a chunked upload session: hashed and size-capped while streaming, stored
-   * under (`uploadId`, `index`) so the session survives a restart. Writing the same index again
-   * replaces the earlier chunk atomically (a client retry after a lost response). `uploadId` is the
-   * session's token hash (64 hex characters), never the token itself.
+   * Receive one chunk of a chunked upload session: hashed and size-capped while streaming, checked
+   * against `size` (and `sha256`, when the client announced one), and only then stored under
+   * (`uploadId`, `index`), where it survives a restart. Writing the same index again replaces the
+   * earlier chunk atomically (a client retry after a lost response); a chunk that fails its check
+   * throws {@link ChunkRejectedError} and leaves the earlier one alone. `uploadId` is the session's
+   * token hash (64 hex characters), never the token itself.
    * @param {string} uploadId
    * @param {number} index
    * @param {NodeJS.ReadableStream} source
-   * @param {{ maxBytes: number }} o
+   * @param {{ size: number, sha256?: string }} expected
    * @returns {Promise<{ size: number, sha256: string }>}
    */
-  async writeChunk(uploadId, index, source, o) {
+  async writeChunk(uploadId, index, source, expected) {
     throw new Error('Storage.writeChunk must be overridden');
   }
 
   /**
-   * The chunks `0..count-1` of a session as one readable stream, in order, for `writeTemp`. A
-   * missing chunk fails the stream; the caller checks completeness against its own records first.
+   * The given chunks of a session as one readable stream, in order, for `writeTemp`. Every chunk is
+   * checked against its recorded size and SHA-256 as it passes; a missing or different one fails the
+   * stream with {@link DamagedChunkError}.
    * @param {string} uploadId
-   * @param {number} count
+   * @param {ChunkRef[]} chunks
    * @returns {NodeJS.ReadableStream}
    */
-  assembleChunks(uploadId, count) {
+  assembleChunks(uploadId, chunks) {
     throw new Error('Storage.assembleChunks must be overridden');
   }
 

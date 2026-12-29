@@ -250,21 +250,29 @@ function contract(name, makeBackend) {
     } finally { cleanup(); }
   });
 
-  test(`${name}: chunked sessions — writeChunk hashes and caps each piece, a re-sent index replaces the earlier chunk, assembleChunks streams them in order, discardChunks removes the session`, async () => {
+  test(`${name}: chunked sessions: writeChunk stores only what was announced, a re-sent index replaces the earlier chunk, assembleChunks streams them in order and checks them, discardChunks removes the session`, async () => {
     const { storage, cleanup } = makeBackend();
     try {
       await storage.prepare();
       const id = 'c3'.repeat(32);
-      const a = await storage.writeChunk(id, 0, streamOf('hello '), { maxBytes: 10 });
+      const put = async (/** @type {number} */ idx, /** @type {string} */ text) => ({ idx, ...await storage.writeChunk(id, idx, streamOf(text), { size: text.length }) });
+      const a = await put(0, 'hello ');
       assert.deepEqual([a.size, a.sha256.length], [6, 64]);
-      await storage.writeChunk(id, 1, streamOf('WRONG'), { maxBytes: 10 });
-      await storage.writeChunk(id, 1, streamOf('world'), { maxBytes: 10 });
-      assert.equal((await streamToBuffer(await storage.assembleChunks(id, 2))).toString(), 'hello world', 'in index order, the re-sent chunk replaced the first version');
-      await assert.rejects(storage.writeChunk(id, 2, streamOf('x'.repeat(11)), { maxBytes: 10 }), (/** @type {any} */ e) => e.code === 'TOO_LARGE');
-      await assert.rejects(storage.writeChunk(id, 2, streamOf(''), { maxBytes: 10 }), (/** @type {any} */ e) => e.code === 'EMPTY');
-      await assert.rejects(streamToBuffer(await storage.assembleChunks(id, 3)), 'a missing chunk fails the assembled stream');
+      await put(1, 'WRONG');
+      const b = await put(1, 'world');
+      const assembled = async (/** @type {any[]} */ chunks) => (await streamToBuffer(storage.assembleChunks(id, chunks))).toString();
+      assert.equal(await assembled([a, b]), 'hello world', 'in index order, the re-sent chunk replaced the first version');
+      // Refused chunks leave the stored one alone.
+      const code = (/** @type {string} */ c) => (/** @type {any} */ e) => e.code === c;
+      await assert.rejects(storage.writeChunk(id, 1, streamOf('worl'), { size: 5 }), code('WRONG_SIZE'));
+      await assert.rejects(storage.writeChunk(id, 1, streamOf('worlds'), { size: 5 }), code('WRONG_SIZE'));
+      await assert.rejects(storage.writeChunk(id, 1, streamOf('w0rld'), { size: 5, sha256: b.sha256 }), code('WRONG_CHECKSUM'));
+      await assert.rejects(storage.writeChunk(id, 1, streamOf(''), { size: 5 }), code('EMPTY'));
+      assert.equal(await assembled([a, b]), 'hello world');
+      await assert.rejects(assembled([a, { ...b, sha256: a.sha256 }]), code('DAMAGED_CHUNK'), 'content that is not what was recorded');
+      await assert.rejects(assembled([a, b, { ...b, idx: 2 }]), code('DAMAGED_CHUNK'), 'a missing chunk fails the assembled stream');
       await storage.discardChunks(id);
-      await assert.rejects(streamToBuffer(await storage.assembleChunks(id, 2)), 'discarded');
+      await assert.rejects(assembled([a, b]), 'discarded');
       await storage.discardChunks(id); // again: a no-op
       await storage.discardChunks('d4'.repeat(32)); // never existed: a no-op
     } finally { cleanup(); }
@@ -275,10 +283,10 @@ function contract(name, makeBackend) {
     try {
       await storage.prepare();
       for (const bad of ['../../etc', 'x'.repeat(64), '', 'C3'.repeat(32)]) {
-        await assert.rejects(storage.writeChunk(bad, 0, streamOf('x'), { maxBytes: 10 }), `upload id ${JSON.stringify(bad)} must be rejected`);
+        await assert.rejects(storage.writeChunk(bad, 0, streamOf('x'), { size: 1 }), `upload id ${JSON.stringify(bad)} must be rejected`);
         await assert.rejects(storage.discardChunks(bad), `upload id ${JSON.stringify(bad)} must be rejected`);
       }
-      for (const bad of [-1, 1.5, 100_000, Number.NaN]) await assert.rejects(storage.writeChunk('c3'.repeat(32), bad, streamOf('x'), { maxBytes: 10 }), `index ${bad} must be rejected`);
+      for (const bad of [-1, 1.5, 100_000, Number.NaN]) await assert.rejects(storage.writeChunk('c3'.repeat(32), bad, streamOf('x'), { size: 1 }), `index ${bad} must be rejected`);
     } finally { cleanup(); }
   });
 }

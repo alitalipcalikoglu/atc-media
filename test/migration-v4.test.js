@@ -17,15 +17,15 @@ test('migration 4: the search column, tags, chunk and outbox tables and their in
   v3.close();
 
   const fresh = new Database(':memory:');
-  assert.equal(fresh.schemaVersion, 4);
+  assert.equal(fresh.schemaVersion, 5);
   const columns = (/** @type {string} */ table) => /** @type {{ name: string }[]} */ (fresh.prepare(`PRAGMA table_info(${table})`).all()).map((c) => c.name);
   assert.ok(columns('files').includes('name_norm'));
   assert.deepEqual(columns('upload_tickets').slice(-3), ['total_bytes', 'chunk_size', 'tags']);
   assert.deepEqual(columns('upload_chunks'), ['token_hash', 'idx', 'size', 'sha256', 'created_at']);
   assert.deepEqual(columns('file_tags'), ['file_id', 'tag']);
-  assert.deepEqual(columns('outbox'), ['seq', 'type', 'data', 'created_at', 'next_at', 'attempts', 'sent_at', 'last_error']);
+  assert.deepEqual(columns('outbox'), ['seq', 'type', 'data', 'created_at', 'next_at', 'attempts', 'sent_at', 'last_error', 'dead_at']);
   const indexes = /** @type {{ name: string }[]} */ (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()).map((i) => i.name);
-  for (const name of ['files_name_norm', 'blobs_mime', 'file_tags_tag', 'outbox_due']) assert.ok(indexes.includes(name), name);
+  for (const name of ['files_name_norm', 'blobs_mime', 'file_tags_tag', 'outbox_due', 'outbox_dead', 'outbox_sent', 'upload_tickets_key']) assert.ok(indexes.includes(name), name);
   fresh.close();
 });
 
@@ -39,10 +39,30 @@ test('migration 4 on a populated v3 database: name_norm is the lower-cased name 
     v3.prepare("INSERT INTO files (id, api_key_id, blob_sha256, name, visibility, created_at) VALUES ('fil_000001aaaaaaaaaaaaaaaa', 'k', ?, 'Hero Banner.png', 'public', 1)").run('a'.repeat(64));
     v3.close();
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 4);
+    assert.equal(db.schemaVersion, 5);
     assert.equal(/** @type {any} */ (db.prepare("SELECT name_norm FROM files WHERE id = 'fil_000001aaaaaaaaaaaaaaaa'").get()).name_norm, 'hero banner.png');
     const files = new FileStore(db);
     assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'BANNER' }).map((f) => [f.id, JSON.parse(f.tags_json)]), [['fil_000001aaaaaaaaaaaaaaaa', []]]);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migration 5: events that had used up their attempts before it are marked dead, others are untouched', () => {
+  class V4Database extends Database {
+    static MIGRATIONS = Database.MIGRATIONS.slice(0, 4);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'media-mig-'));
+  try {
+    const v4 = new V4Database(`${dir}/media.db`);
+    const add = v4.prepare("INSERT INTO outbox (type, data, created_at, next_at, attempts, sent_at) VALUES ('file.created', '{}', 1, ?, ?, ?)");
+    add.run(500, 20, null);
+    add.run(600, 3, null);
+    add.run(700, 20, 650);
+    v4.close();
+    const db = new Database(`${dir}/media.db`);
+    assert.deepEqual(db.prepare('SELECT dead_at FROM outbox ORDER BY seq').all().map((r) => r.dead_at), [500, null, null]);
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
