@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Ids } from '@atc-web/atc-service-core/ids';
+import { Owner } from '../domain/owner.js';
 import { Outbox } from '../outbox.js';
 
 /** @typedef {{ sha256: string, delete_token: string }} MarkedBlobRow */
@@ -8,10 +9,12 @@ import { Outbox } from '../outbox.js';
 /** @typedef {import('../types.js').BlobRow} BlobRow */
 /** @typedef {import('../types.js').FileRecord} FileRecord */
 /** @typedef {import('../types.js').Visibility} Visibility */
+/** @typedef {import('../types.js').OwnerRef} OwnerRef */
 
 /**
  * @typedef {object} ListQuery
- * @property {string|null} apiKeyId  null = every key's files (admin keys).
+ * @property {string|null} [apiKeyId]   One key's files; null or left out: every key's.
+ * @property {string|null} [endUserId]  One end user's files; null: files without an end user; left out: both.
  * @property {number} limit
  * @property {{ createdAt: number, id: string }} [before]
  * @property {boolean} [deleted]   The trash instead of the live files.
@@ -27,8 +30,8 @@ import { Outbox } from '../outbox.js';
  * transaction, so a subscriber never sees an event without the change or a change without its event.
  */
 export class FileStore {
-  static SELECT = `SELECT f.id, f.api_key_id, f.blob_sha256, f.name, f.visibility, f.created_at, f.deleted_at,
-    b.sha256, b.size, b.mime, b.width, b.height,
+  static SELECT = `SELECT f.id, f.api_key_id, f.end_user_id, f.blob_sha256, f.name, f.visibility, f.created_at, f.deleted_at,
+    b.sha256, b.size, f.mime, b.width, b.height,
     (SELECT json_group_array(tag) FROM (SELECT tag FROM file_tags t WHERE t.file_id = f.id ORDER BY tag)) AS tags_json
     FROM files f JOIN blobs b ON b.sha256 = f.blob_sha256`;
 
@@ -48,20 +51,24 @@ export class FileStore {
       // this content again since I marked it as orphaned" and refuse to delete it.
       blobUpsert: db.prepare(`INSERT INTO blobs (sha256, size, mime, width, height, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (sha256) DO UPDATE SET delete_token = NULL`),
       blobGet: db.prepare(`SELECT sha256, size, mime, width, height, created_at, delete_token FROM blobs WHERE sha256 = ?`),
-      fileInsert: db.prepare(`INSERT INTO files (id, api_key_id, blob_sha256, name, name_norm, visibility, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+      fileInsert: db.prepare(`INSERT INTO files (id, api_key_id, end_user_id, blob_sha256, mime, name, name_norm, visibility, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       fileById: db.prepare(`${FileStore.SELECT} WHERE f.id = ?`),
       tagInsert: db.prepare('INSERT OR IGNORE INTO file_tags (file_id, tag) VALUES (?, ?)'),
       tagsDelete: db.prepare('DELETE FROM file_tags WHERE file_id = ?'),
-      quarantineInsert: db.prepare('INSERT INTO quarantine (id, api_key_id, name, mime, size, sha256, signature, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+      quarantineInsert: db.prepare('INSERT INTO quarantine (id, api_key_id, end_user_id, name, mime, size, sha256, signature, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
       quarantineList: db.prepare('SELECT * FROM quarantine WHERE created_at < ? OR (created_at = ? AND id < ?) ORDER BY created_at DESC, id DESC LIMIT ?'),
       quarantineGet: db.prepare('SELECT * FROM quarantine WHERE id = ?'),
       quarantineDelete: db.prepare('DELETE FROM quarantine WHERE id = ?'),
       quarantineCount: db.prepare('SELECT COUNT(*) AS n FROM quarantine'),
       quarantineOld: db.prepare('SELECT id FROM quarantine WHERE created_at < ?'),
-      fileSoftDelete: db.prepare(`UPDATE files SET deleted_at = ? WHERE id = ? AND api_key_id = ? AND deleted_at IS NULL`),
-      fileRestore: db.prepare(`UPDATE files SET deleted_at = NULL WHERE id = ? AND api_key_id = ? AND deleted_at IS NOT NULL`),
-      fileSetVisibility: db.prepare(`UPDATE files SET visibility = ? WHERE id = ? AND api_key_id = ? AND deleted_at IS NULL`),
-      fileSetName: db.prepare(`UPDATE files SET name = ?, name_norm = lower(?) WHERE id = ? AND api_key_id = ? AND deleted_at IS NULL`),
+      fileSoftDelete: db.prepare(`UPDATE files SET deleted_at = ? WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NULL`),
+      fileRestore: db.prepare(`UPDATE files SET deleted_at = NULL WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NOT NULL`),
+      fileSetVisibility: db.prepare(`UPDATE files SET visibility = ? WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NULL`),
+      fileSetName: db.prepare(`UPDATE files SET name = ?, name_norm = lower(?) WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NULL`),
+      fileSetOwner: db.prepare('UPDATE files SET api_key_id = ?, end_user_id = ? WHERE id = ?'),
+      liveBytes: db.prepare('SELECT COALESCE(SUM(b.size), 0) AS n FROM files f JOIN blobs b ON b.sha256 = f.blob_sha256 WHERE f.api_key_id = ? AND f.end_user_id IS ? AND f.deleted_at IS NULL'),
+      retainedBytes: db.prepare(`SELECT (SELECT COALESCE(SUM(b.size), 0) FROM files f JOIN blobs b ON b.sha256 = f.blob_sha256 WHERE f.api_key_id = ? AND f.end_user_id IS ? AND f.deleted_at IS NOT NULL)
+        + (SELECT COALESCE(SUM(size), 0) FROM quarantine WHERE api_key_id = ? AND end_user_id IS ?) AS n`),
       fileDelete: db.prepare('DELETE FROM files WHERE id = ?'),
       filesExpired: db.prepare(`${FileStore.SELECT} WHERE f.deleted_at IS NOT NULL AND f.deleted_at < ? ORDER BY f.deleted_at`),
       blobRefs: db.prepare('SELECT COUNT(*) AS n FROM files WHERE blob_sha256 = ?'),
@@ -91,16 +98,16 @@ export class FileStore {
 
   /**
    * Register a blob (no-op if already present) and a file pointing at it.
-   * @param {{ apiKeyId: string, blob: Omit<BlobRow, 'created_at'>, name: string, visibility: Visibility, tags?: string[] }} input
+   * @param {OwnerRef & { blob: Omit<BlobRow, 'created_at'>, name: string, visibility: Visibility, tags?: string[] }} input
    * @param {number} [now]
    * @param {(fileId: string) => void} [within]  More writes for the same transaction (the ticket the file consumes).
    * @returns {FileRecord}
    */
-  createFile({ apiKeyId, blob, name, visibility, tags = [] }, now = Date.now(), within) {
+  createFile({ apiKeyId, endUserId = null, blob, name, visibility, tags = [] }, now = Date.now(), within) {
     const id = Ids.create('fil');
     return this.db.transaction(() => {
       this.stmt.blobUpsert.run(blob.sha256, blob.size, blob.mime, blob.width, blob.height, now);
-      this.stmt.fileInsert.run(id, apiKeyId, blob.sha256, name, name.toLowerCase(), visibility, now);
+      this.stmt.fileInsert.run(id, apiKeyId, endUserId, blob.sha256, blob.mime, name, name.toLowerCase(), visibility, now);
       for (const tag of tags) this.stmt.tagInsert.run(id, tag);
       const record = /** @type {FileRecord} */ (this.stmt.fileById.get(id));
       within?.(id);
@@ -124,16 +131,17 @@ export class FileStore {
 
   /**
    * Live files (or, with `deleted`, the trash: soft-deleted files not yet purged), newest first: one
-   * owner's, or every owner's when `apiKeyId` is null, narrowed by the optional filters. The
+   * key's, one end user's or everybody's, narrowed by the optional filters. The
    * statement is built from the filters present and cached per combination.
    * @param {ListQuery} q
    */
-  list({ apiKeyId, limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' }, deleted = false, q, mime, sha256, tag }) {
+  list({ apiKeyId = null, endUserId, limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' }, deleted = false, q, mime, sha256, tag }) {
     /** @type {string[]} */ const where = [deleted ? 'f.deleted_at IS NOT NULL' : 'f.deleted_at IS NULL'];
     /** @type {(string|number)[]} */ const args = [];
     if (apiKeyId !== null) { where.push('f.api_key_id = ?'); args.push(apiKeyId); }
+    if (endUserId === null) where.push('f.end_user_id IS NULL'); else if (endUserId !== undefined) { where.push('f.end_user_id = ?'); args.push(endUserId); }
     if (q !== undefined) { where.push("f.name_norm LIKE ? ESCAPE '\\'"); args.push(`%${q.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`); }
-    if (mime !== undefined) { where.push('b.mime = ?'); args.push(mime); }
+    if (mime !== undefined) { where.push('f.mime = ?'); args.push(mime); }
     if (sha256 !== undefined) { where.push('b.sha256 = ?'); args.push(sha256); }
     if (tag !== undefined) { where.push('EXISTS (SELECT 1 FROM file_tags t WHERE t.file_id = f.id AND t.tag = ?)'); args.push(tag); }
     where.push('(f.created_at < ? OR (f.created_at = ? AND f.id < ?))');
@@ -144,8 +152,8 @@ export class FileStore {
     return /** @type {FileRecord[]} */ (stmt.all(...args));
   }
 
-  /** @param {{ id: string, apiKeyId: string, name: string, mime: string|null, size: number, sha256: string, signature: string }} q @param {number} now */
-  quarantineAdd(q, now) { this.stmt.quarantineInsert.run(q.id, q.apiKeyId, q.name, q.mime, q.size, q.sha256, q.signature, now); }
+  /** @param {OwnerRef & { id: string, name: string, mime: string|null, size: number, sha256: string, signature: string }} q @param {number} now */
+  quarantineAdd(q, now) { this.stmt.quarantineInsert.run(q.id, q.apiKeyId, q.endUserId ?? null, q.name, q.mime, q.size, q.sha256, q.signature, now); }
   /** @param {{ limit: number, before?: { createdAt: number, id: string } }} q @returns {Record<string, any>[]} */
   quarantined({ limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' } }) { return /** @type {any} */ (this.stmt.quarantineList.all(before.createdAt, before.createdAt, before.id, limit)); }
   /** @param {string} id @returns {Record<string, any>|undefined} */
@@ -158,12 +166,12 @@ export class FileStore {
 
   /**
    * @param {string} id
-   * @param {string} apiKeyId
+   * @param {OwnerRef} owner
    * @param {number} [now]
    */
-  softDelete(id, apiKeyId, now = Date.now()) {
+  softDelete(id, owner, now = Date.now()) {
     return this.db.transaction(() => {
-      const changed = this.stmt.fileSoftDelete.run(now, id, apiKeyId).changes === 1;
+      const changed = this.stmt.fileSoftDelete.run(now, id, owner.apiKeyId, owner.endUserId ?? null).changes === 1;
       if (changed) this.#event('file.deleted', this.byId(id), now);
       return changed;
     });
@@ -171,12 +179,12 @@ export class FileStore {
 
   /**
    * @param {string} id
-   * @param {string} apiKeyId
+   * @param {OwnerRef} owner
    * @param {number} [now]
    */
-  restore(id, apiKeyId, now = Date.now()) {
+  restore(id, owner, now = Date.now()) {
     return this.db.transaction(() => {
-      const changed = this.stmt.fileRestore.run(id, apiKeyId).changes === 1;
+      const changed = this.stmt.fileRestore.run(id, owner.apiKeyId, owner.endUserId ?? null).changes === 1;
       if (changed) this.#event('file.restored', this.byId(id), now);
       return changed;
     });
@@ -184,18 +192,20 @@ export class FileStore {
 
   /**
    * @param {string} id
-   * @param {string} apiKeyId
+   * @param {OwnerRef} owner
    * @param {{ visibility?: Visibility, name?: string, tags?: string[] }} patch
    * @param {number} [now]
    */
-  update(id, apiKeyId, patch, now = Date.now()) {
+  update(id, owner, patch, now = Date.now()) {
+    const key = owner.apiKeyId;
+    const user = owner.endUserId ?? null;
     return this.db.transaction(() => {
       let changed = false;
-      if (patch.visibility !== undefined) changed = this.stmt.fileSetVisibility.run(patch.visibility, id, apiKeyId).changes === 1 || changed;
-      if (patch.name !== undefined) changed = this.stmt.fileSetName.run(patch.name, patch.name, id, apiKeyId).changes === 1 || changed;
+      if (patch.visibility !== undefined) changed = this.stmt.fileSetVisibility.run(patch.visibility, id, key, user).changes === 1 || changed;
+      if (patch.name !== undefined) changed = this.stmt.fileSetName.run(patch.name, patch.name, id, key, user).changes === 1 || changed;
       if (patch.tags !== undefined) {
         const f = this.byId(id);
-        if (f && f.api_key_id === apiKeyId && f.deleted_at === null) {
+        if (f && Owner.owns(f, owner) && f.deleted_at === null) {
           this.stmt.tagsDelete.run(id);
           for (const tag of patch.tags) this.stmt.tagInsert.run(id, tag);
           changed = true;
@@ -203,6 +213,19 @@ export class FileStore {
       }
       if (changed) this.#event('file.updated', this.byId(id), now);
       return changed;
+    });
+  }
+
+  /**
+   * Give a file (live or in the trash) to another owner, recording `file.updated`.
+   * @param {string} id
+   * @param {OwnerRef} owner
+   * @param {number} [now]
+   */
+  setOwner(id, owner, now = Date.now()) {
+    this.db.transaction(() => {
+      this.stmt.fileSetOwner.run(owner.apiKeyId, owner.endUserId ?? null, id);
+      this.#event('file.updated', this.byId(id), now);
     });
   }
 
@@ -280,9 +303,14 @@ export class FileStore {
     return confirmed;
   }
 
-  /** Bytes of the live files a key owns (each file counts its full size, also when the bytes are shared). @param {string} apiKeyId */
-  usedBytes(apiKeyId) {
-    return Number(/** @type {{ n: number }} */ (this.db.prepare('SELECT COALESCE(SUM(b.size), 0) AS n FROM files f JOIN blobs b ON b.sha256 = f.blob_sha256 WHERE f.api_key_id = ? AND f.deleted_at IS NULL').get(apiKeyId)).n);
+  /** Bytes of an owner's live files (each file counts its full size, also when the bytes are shared). @param {OwnerRef} owner */
+  usedBytes(owner) {
+    return Number(/** @type {{ n: number }} */ (this.stmt.liveBytes.get(owner.apiKeyId, owner.endUserId ?? null)).n);
+  }
+
+  /** Bytes an owner no longer has but the disk still holds: files in the trash and quarantined uploads. @param {OwnerRef} owner */
+  retainedBytes(owner) {
+    return Number(/** @type {{ n: number }} */ (this.stmt.retainedBytes.get(owner.apiKeyId, owner.endUserId ?? null, owner.apiKeyId, owner.endUserId ?? null)).n);
   }
 
   /** @returns {{ files: number, blobs: number, bytes: number }} */

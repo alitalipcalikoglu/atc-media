@@ -21,10 +21,10 @@ upload is streamed to a ClamAV daemon (INSTREAM); an infected file is quarantine
 ## Persistence
 
 SQLite (`DB_PATH`): `blobs` (sha256-keyed), `files` (references a blob, soft-delete via
-`deleted_at`, `name_norm` for search), `file_tags`, `upload_tickets` (hashed token, single use; chunked sessions carry `total_bytes`/`chunk_size`) with `upload_chunks`, `quarantine` (infected uploads), `outbox` (file events). 5
+`deleted_at`, `name_norm` for search), `file_tags`, `upload_tickets` (hashed token, single use; chunked sessions carry `total_bytes`/`chunk_size`) with `upload_chunks`, `quarantine` (infected uploads), `outbox` (file events). 6
 migrations by `user_version` (v1 base schema, v2 the Stage 8.1 purge token on `blobs`, v3 the
 `quarantine` table, v4 search column, tags, chunked uploads and the event outbox, v5 dead events and
-their indexes), applied in order on start. Object storage on disk:
+their indexes, v6 `end_user_id` on `files`, `upload_tickets` and `quarantine` plus `files.mime`), applied in order on start. Object storage on disk:
 `<dataDir>/objects/<sha2>/<sha4>/<sha256>` (immutable originals), `<dataDir>/variants/<sha256>/
 <name>.webp` (derived), `<dataDir>/tmp/<uuid>` (in-flight uploads, written with `flags:'wx', mode
 0600`, moved into place with `rename`), `<dataDir>/trash/<token>.object` / `<token>.variants`
@@ -129,7 +129,12 @@ continued with a fresh span-id; untrusted or malformed, a fresh trace is started
 
 ## Security model
 
-API keys (`id:secret`, no roles). `SIGNING_SECRET` (HMAC over file id, variant, expiry) for signed
+API keys (`id:secret[:role[:enduser]]`). A key with the `enduser` flag acts for the user in `X-User-Id`
+(required, once, well-formed; refused for every other key): the owner of files, tickets, quotas and rate
+limits is then key + user (`Owner`, settled in `ApiKeyAuth` together with the key, so no authenticated route
+can skip it), and a foreign file or ticket answers like a missing one. Such a key never has the admin role and
+must have a quota; both are checked at startup. `test/end-user-files.test.js` lists every registered `/v1`
+route and fails when a new one has no ownership check. `SIGNING_SECRET` (HMAC over file id, variant, expiry) for signed
 delivery URLs. Stage 8 adds `SIGNING_SECRET_PREVIOUS`: an optional rotation grace — verification
 accepts a signature made with `current` or `previous`, signing only ever uses `current`, and an
 unknown/tampered/expired signature still fails closed regardless of rotation state (see README

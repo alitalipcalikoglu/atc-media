@@ -1,4 +1,5 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
+import { ApiKeyAuth } from './http/api-key-auth.js';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustProxyHops } from '@atc-web/atc-service-core/config';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
@@ -151,6 +152,14 @@ export class Config {
     for (const id of listedAdmins) if (!keyIds.includes(id)) throw new ConfigError(`ADMIN_KEYS names unknown key "${id}"`);
     const apiKeys = parsedKeys.map((k) => (listedAdmins.includes(k.id) ? { ...k, role: /** @type {const} */ ('admin') } : k));
     const adminKeys = apiKeys.filter((k) => k.role === 'admin').map((k) => k.id);
+    const keyQuotaBytes = Config.#parseKeyLimits(r.optional('KEY_QUOTA_BYTES'), keyIds, 'KEY_QUOTA_BYTES');
+    const defaultQuotaBytes = r.integer('DEFAULT_QUOTA_BYTES', 0, { min: 0 });
+    for (const k of apiKeys.filter(ApiKeyAuth.actsForEndUsers)) {
+      // An admin key sees every file; end users behind it would too.
+      if (k.role === 'admin') throw new ConfigError(`MEDIA_API_KEYS key "${k.id}" acts for end users (${ApiKeyAuth.END_USER_FLAG}) and must not have the admin role or be listed in ADMIN_KEYS`);
+      // End users are not trusted callers: without a limit one of them can fill the disk for all.
+      if (!keyQuotaBytes[k.id] && !defaultQuotaBytes) throw new ConfigError(`MEDIA_API_KEYS key "${k.id}" acts for end users (${ApiKeyAuth.END_USER_FLAG}) and needs a storage quota per user: set KEY_QUOTA_BYTES=${k.id}:<bytes> or DEFAULT_QUOTA_BYTES`);
+    }
     const clamdHost = r.optional('CLAMD_HOST');
     const clamd = clamdHost ? {
       host: clamdHost,
@@ -179,8 +188,8 @@ export class Config {
       variantWaitTimeoutMs: r.integer('VARIANT_WAIT_TIMEOUT_MS', 30_000, { min: 1_000, max: 300_000 }),
       maxUploadBytes: r.integer('MAX_UPLOAD_BYTES', 25 * 1024 * 1024, { min: 1024 }),
       keyMaxUploadBytes: Config.#parseKeyLimits(r.optional('KEY_MAX_UPLOAD_BYTES'), keyIds, 'KEY_MAX_UPLOAD_BYTES'),
-      keyQuotaBytes: Config.#parseKeyLimits(r.optional('KEY_QUOTA_BYTES'), keyIds, 'KEY_QUOTA_BYTES'),
-      defaultQuotaBytes: r.integer('DEFAULT_QUOTA_BYTES', 0, { min: 0 }),
+      keyQuotaBytes,
+      defaultQuotaBytes,
       minFreeBytes: r.integer('MIN_FREE_BYTES', 0, { min: 0 }),
       maxImagePixels: r.integer('MAX_IMAGE_PIXELS', 50_000_000, { min: 10_000 }),
       allowedTypes,
@@ -241,10 +250,11 @@ export class Config {
   }
 
   /**
+   * `id:secret[:role[:enduser]]`; the flag marks a key that acts for end users.
    * @param {string} raw
    * @returns {ApiKey[]}
    */
   static #parseApiKeys(raw) {
-    return /** @type {ApiKey[]} */ (parseApiKeys(raw, 'MEDIA_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], minSecretLength: Config.MIN_SECRET_LENGTH }));
+    return /** @type {ApiKey[]} */ (parseApiKeys(raw, 'MEDIA_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], minSecretLength: Config.MIN_SECRET_LENGTH, scopeValidate: (s) => s === ApiKeyAuth.END_USER_FLAG, scopeNoun: 'flag' }));
   }
 }

@@ -5,6 +5,7 @@ import { ChunkRejectedError, DamagedChunkError, UploadError } from '../storage/s
 import { TypeSniffer } from '../storage/type-sniffer.js';
 import { MediaError } from './errors.js';
 import { FileName } from './file-name.js';
+import { Owner } from './owner.js';
 import { QuotaReservations } from './quota-reservations.js';
 import { Semaphore, SemaphoreQueueFullError, SemaphoreTimeoutError } from './semaphore.js';
 import { Tags } from './tags.js';
@@ -12,6 +13,7 @@ import { TicketStore } from '../store/ticket-store.js';
 
 /** @typedef {import('../types.js').FileRecord} FileRecord */
 /** @typedef {import('../types.js').Visibility} Visibility */
+/** @typedef {import('../types.js').OwnerRef} OwnerRef */
 /** @typedef {import('../types.js').VariantSpec} VariantSpec */
 /** @typedef {import('../types.js').Logger} Logger */
 /** @typedef {import('../store/file-store.js').FileStore} FileStore */
@@ -21,8 +23,7 @@ import { TicketStore } from '../store/ticket-store.js';
 /** @typedef {import('../url-signer.js').UrlSigner} UrlSigner */
 
 /**
- * @typedef {object} UploadOptions
- * @property {string} apiKeyId
+ * @typedef {object} UploadFields
  * @property {string|null} [name]
  * @property {Visibility} [visibility]
  * @property {number} [maxBytes]          Tighter than the service limit (tickets).
@@ -31,6 +32,7 @@ import { TicketStore } from '../store/ticket-store.js';
  * @property {number} [expectedBytes]     Size of the stream when it is known beforehand (an assembled session), for the free space check.
  * @property {(fileId: string) => void} [onCreate]  Runs in the transaction that creates the file.
  */
+/** @typedef {OwnerRef & UploadFields} UploadOptions */
 
 /**
  * @typedef {object} MediaServiceOptions
@@ -111,7 +113,7 @@ export class MediaService {
     /** @type {Map<string, Promise<void>>} */
     this.inflight = new Map();
     this.semaphore = new Semaphore(options.maxConcurrentVariants);
-    /** Files about to be recorded, and chunks being received: both count against the key's quota before the database knows them. */
+    /** Files about to be recorded, and chunks being received: both count against the owner's quota before the database knows them. */
     this.committing = new QuotaReservations();
     this.receiving = new QuotaReservations();
   }
@@ -123,15 +125,26 @@ export class MediaService {
     return (apiKeyId && this.options.keyMaxUploadBytes?.[apiKeyId]) || this.options.maxUploadBytes;
   }
 
-  /** The storage quota of one API key in bytes (its own, else the default), or null for unlimited. @param {string} [apiKeyId] */
+  /** The storage quota of one API key in bytes (its own, else the default), or null for unlimited. For a key that acts for end users it is the quota of each user. @param {string} [apiKeyId] */
   quotaFor(apiKeyId) {
     const q = (apiKeyId && this.options.keyQuotaBytes?.[apiKeyId]) || this.options.defaultQuotaBytes || 0;
     return q > 0 ? q : null;
   }
 
-  /** What a key owns and may own. @param {string} apiKeyId */
-  usage(apiKeyId) {
-    return { keyId: apiKeyId, usedBytes: this.files.usedBytes(apiKeyId), quotaBytes: this.quotaFor(apiKeyId), maxUploadBytes: this.limitFor(apiKeyId) };
+  /** What an owner has and may have. @param {OwnerRef} owner */
+  usage(owner) {
+    return { keyId: owner.apiKeyId, endUser: owner.endUserId ?? null, usedBytes: this.files.usedBytes(owner), retainedBytes: this.files.retainedBytes(owner), quotaBytes: this.quotaFor(owner.apiKeyId), maxUploadBytes: this.limitFor(owner.apiKeyId) };
+  }
+
+  /**
+   * Bytes of an owner that count against the quota for something new. Trash and quarantine do not
+   * count for a key of its own (a trusted caller). An end user could fill the disk by uploading and
+   * deleting, so what is kept of theirs may reach the quota once more; the rest counts.
+   * @param {OwnerRef} owner @param {number} quota
+   */
+  #countedBytes(owner, quota) {
+    const live = this.files.usedBytes(owner);
+    return (owner.endUserId ?? null) === null ? live : live + Math.max(0, this.files.retainedBytes(owner) - quota);
   }
 
   /**
@@ -153,30 +166,31 @@ export class MediaService {
   }
 
   /**
-   * Check a file of known size against the key's quota and hold its bytes until it is recorded. One
+   * Check a file of known size against its owner's quota and hold its bytes until it is recorded. One
    * synchronous step, so of several concurrent uploads only those that fit together pass.
-   * @param {string} apiKeyId @param {number} size @param {string} [what] For the message. @returns {() => void} Releases the hold.
+   * @param {OwnerRef} owner @param {number} size @param {{ what?: string, stored?: boolean }} [o]  `what`: for the message; `stored`: the bytes are on disk already (a file moving out of the trash or to another owner), so only live files count.
+   * @returns {() => void} Releases the hold.
    */
-  #holdQuota(apiKeyId, size, what = 'this upload') {
-    const quota = this.quotaFor(apiKeyId);
+  #holdQuota(owner, size, { what = 'this upload', stored = false } = {}) {
+    const quota = this.quotaFor(owner.apiKeyId);
     if (quota === null) return () => {};
-    const used = this.files.usedBytes(apiKeyId) + this.committing.held(apiKeyId);
+    const used = (stored ? this.files.usedBytes(owner) : this.#countedBytes(owner, quota)) + this.committing.held(owner);
     if (used + size > quota) throw new MediaError('QUOTA_EXCEEDED', `${what} would exceed the storage quota of ${quota} bytes`, { quotaBytes: quota, usedBytes: used });
-    return this.committing.take(apiKeyId, size);
+    return this.committing.take(owner, size);
   }
 
   /**
-   * The same for a chunk: it is counted with the key's files and with every chunk the key has staged
+   * The same for a chunk: it is counted with the owner's files and with every chunk they have staged
    * in open sessions, so sessions that are never completed cannot fill the disk past the quota. A
    * chunk that replaces one of the same index only needs the difference.
-   * @param {string} apiKeyId @param {number} size @param {number} replaces @returns {() => void}
+   * @param {OwnerRef} owner @param {number} size @param {number} replaces @returns {() => void}
    */
-  #holdChunkQuota(apiKeyId, size, replaces) {
-    const quota = this.quotaFor(apiKeyId);
+  #holdChunkQuota(owner, size, replaces) {
+    const quota = this.quotaFor(owner.apiKeyId);
     if (quota === null) return () => {};
-    const used = this.files.usedBytes(apiKeyId) + this.committing.held(apiKeyId) + this.tickets.stagedBytes(apiKeyId) + this.receiving.held(apiKeyId);
+    const used = this.#countedBytes(owner, quota) + this.committing.held(owner) + this.tickets.stagedBytes(owner) + this.receiving.held(owner);
     if (used - replaces + size > quota) throw new MediaError('QUOTA_EXCEEDED', `this chunk would exceed the storage quota of ${quota} bytes (stored files plus chunks of open sessions)`, { quotaBytes: quota, usedBytes: used });
-    return this.receiving.take(apiKeyId, size);
+    return this.receiving.take(owner, size);
   }
 
   /**
@@ -187,12 +201,14 @@ export class MediaService {
    * @returns {Promise<FileRecord>}
    */
   async upload(stream, o) {
+    /** @type {OwnerRef} */
+    const owner = { apiKeyId: o.apiKeyId, endUserId: o.endUserId ?? null };
     const limit = this.limitFor(o.apiKeyId);
     const quota = this.quotaFor(o.apiKeyId);
-    const used = quota !== null && o.apiKeyId ? this.files.usedBytes(o.apiKeyId) : 0;
+    const used = quota === null ? 0 : this.#countedBytes(owner, quota);
     if (quota !== null && used >= quota) throw new MediaError('QUOTA_EXCEEDED', `storage quota of ${quota} bytes is used up`, { quotaBytes: quota, usedBytes: used });
     await this.#assertFreeSpace(o.expectedBytes);
-    // The upload may not push the key over its quota: the limit for this stream is the smaller of its normal limit and what is left.
+    // The upload may not push its owner over the quota: the limit for this stream is the smaller of its normal limit and what is left.
     const maxBytes = Math.min(o.maxBytes ?? limit, limit, quota === null ? Infinity : quota - used);
     const allowed = o.allowedTypes ? o.allowedTypes.filter((t) => this.options.allowedTypes.includes(t)) : this.options.allowedTypes;
     let received;
@@ -232,8 +248,8 @@ export class MediaService {
           const id = Ids.create('qua', this.now());
           const name = FileName.sanitize(o.name, mime);
           await this.storage.quarantine(/** @type {any} */ (tempKey), id);
-          this.files.quarantineAdd({ id, apiKeyId: o.apiKeyId, name, mime, size, sha256, signature: /** @type {string} */ (verdict.signature) }, this.now());
-          this.log.warn({ quarantineId: id, signature: verdict.signature, apiKeyId: o.apiKeyId, sha256 }, 'infected upload quarantined');
+          this.files.quarantineAdd({ id, ...owner, name, mime, size, sha256, signature: /** @type {string} */ (verdict.signature) }, this.now());
+          this.log.warn({ quarantineId: id, signature: verdict.signature, ...owner, sha256 }, 'infected upload quarantined');
           throw new MediaError('INFECTED', `the file contains malware (${verdict.signature}); it was quarantined`, { quarantineId: id, signature: verdict.signature });
         }
       }
@@ -258,12 +274,12 @@ export class MediaService {
       }
       /** @type {import('../storage/storage.js').ObjectKey} */
       const key = { kind: 'object', sha256 };
-      // The size is final only now (normalising may have changed it), and other uploads of this key may
+      // The size is final only now (normalising may have changed it), and other uploads of this owner may
       // have finished meanwhile. Checked before the object exists, so a refusal leaves nothing to clean up.
-      release = this.#holdQuota(o.apiKeyId, size);
+      release = this.#holdQuota(owner, size);
       const stored = await this.storage.commit(tempKey, key);
       const record = this.files.createFile({
-        apiKeyId: o.apiKeyId,
+        ...owner,
         blob: { sha256, size, mime, width, height },
         name: FileName.sanitize(o.name, mime),
         visibility: o.visibility ?? 'private',
@@ -289,7 +305,7 @@ export class MediaService {
         }
       }
       await this.storage.discard(tempKey);
-      this.log.info({ fileId: record.id, sha256, mime, size, apiKeyId: o.apiKeyId }, 'file stored');
+      this.log.info({ fileId: record.id, sha256, mime, size, ...owner }, 'file stored');
       return record;
     } catch (err) {
       release();
@@ -301,11 +317,13 @@ export class MediaService {
   /**
    * Issue a ticket a browser can use to upload once, directly, without an API key. With `totalBytes`
    * the ticket is a chunked, resumable session (`PUT …/chunks/:index`, then `POST …/complete`): the
-   * size is fixed up front so the key's limit and quota are checked before a single byte arrives.
-   * @param {{ apiKeyId: string, visibility?: Visibility, maxBytes?: number, allowedTypes?: string[], name?: string|null, totalBytes?: number, chunkSize?: number, tags?: string[] }} t
+   * size is fixed up front so the limit and the quota are checked before a single byte arrives.
+   * @param {OwnerRef & { visibility?: Visibility, maxBytes?: number, allowedTypes?: string[], name?: string|null, totalBytes?: number, chunkSize?: number, tags?: string[] }} t
    * @returns {{ token: string, uploadUrl: string, expiresAt: number, maxBytes: number, allowedTypes: string[], chunked: { totalBytes: number, chunkSize: number, chunkCount: number }|null }}
    */
   createTicket(t) {
+    /** @type {OwnerRef} */
+    const owner = { apiKeyId: t.apiKeyId, endUserId: t.endUserId ?? null };
     const limit = this.limitFor(t.apiKeyId);
     const chunked = t.totalBytes !== undefined;
     if (!chunked && t.chunkSize !== undefined) throw new MediaError('INVALID_ARGUMENT', 'chunkSize needs totalBytes');
@@ -317,11 +335,11 @@ export class MediaService {
     const allowedTypes = t.allowedTypes ?? this.options.allowedTypes;
     const unknown = allowedTypes.filter((x) => !this.options.allowedTypes.includes(x));
     if (unknown.length) throw new MediaError('INVALID_ARGUMENT', `types not allowed by this service: ${unknown.join(', ')}`);
-    // A key whose quota is used up gets no ticket: the browser would otherwise upload the whole file to a 507.
+    // An owner whose quota is used up gets no ticket: the browser would otherwise upload the whole file to a 507.
     // A chunked session knows its size, so it is refused as soon as it would not fit.
     const quota = this.quotaFor(t.apiKeyId);
     if (quota !== null) {
-      const used = this.files.usedBytes(t.apiKeyId);
+      const used = this.#countedBytes(owner, quota);
       if (used >= quota || (chunked && used + maxBytes > quota)) throw new MediaError('QUOTA_EXCEEDED', chunked ? `an upload of ${maxBytes} bytes would exceed the storage quota of ${quota} bytes` : `storage quota of ${quota} bytes is used up`, { quotaBytes: quota, usedBytes: used });
     }
     const tags = Tags.normalize(t.tags);
@@ -336,7 +354,7 @@ export class MediaService {
       plan = { totalBytes: maxBytes, chunkSize, chunkCount };
     }
     const { token, expiresAt } = this.tickets.create({
-      apiKeyId: t.apiKeyId, visibility: t.visibility ?? 'private', maxBytes, allowedTypes: t.allowedTypes ?? null, name: t.name ?? null,
+      ...owner, visibility: t.visibility ?? 'private', maxBytes, allowedTypes: t.allowedTypes ?? null, name: t.name ?? null,
       ttlMs: chunked ? (this.options.uploadTtlMs ?? MediaService.DEFAULT_UPLOAD_TTL_MS) : this.options.uploadTicketTtlSec * 1000,
       totalBytes: plan?.totalBytes ?? null, chunkSize: plan?.chunkSize ?? null, tags,
     }, this.now());
@@ -344,6 +362,17 @@ export class MediaService {
   }
 
   // ---------------------------------------------------------------- chunked uploads
+
+  /**
+   * Refuse a ticket that belongs to another owner, with the answer an unknown one gets. For a request
+   * that carries an API key besides the token; without one the token alone is the credential.
+   * @param {string} token
+   * @param {OwnerRef|undefined} scope  undefined = any owner (admin keys).
+   */
+  assertTicketOwner(token, scope) {
+    const ticket = this.tickets.find(token);
+    if (ticket && !Owner.owns(ticket, scope)) throw new MediaError('INVALID_TICKET', 'upload ticket is invalid, used or expired');
+  }
 
   /**
    * The live chunked session behind a token, or the matching error.
@@ -382,7 +411,7 @@ export class MediaService {
    * Store one chunk. Every chunk but the last must be exactly `chunkSize` long; the last one is
    * whatever remains. Size and the optional client checksum (`X-Chunk-Sha256`) are verified before
    * the chunk is stored: re-sending an index replaces the earlier chunk, a refused one leaves it
-   * (and every other chunk) as it was. Chunks count against the key's quota while they are staged.
+   * (and every other chunk) as it was. Chunks count against the owner's quota while they are staged.
    * @param {string} token
    * @param {number} index
    * @param {NodeJS.ReadableStream} stream
@@ -395,7 +424,7 @@ export class MediaService {
     const expected = index === chunkCount - 1 ? s.total_bytes - s.chunk_size * (chunkCount - 1) : s.chunk_size;
     const hash = TicketStore.hash(token);
     const stored = this.tickets.chunks(hash).find((c) => c.idx === index);
-    const release = this.#holdChunkQuota(s.api_key_id, expected, stored?.size ?? 0);
+    const release = this.#holdChunkQuota(Owner.of(s), expected, stored?.size ?? 0);
     try {
       await this.#assertFreeSpace(expected);
       const written = await this.storage.writeChunk(hash, index, stream, { size: expected, sha256: o.sha256?.toLowerCase() });
@@ -442,7 +471,7 @@ export class MediaService {
     let record;
     try {
       record = await this.upload(this.storage.assembleChunks(hash, chunks), {
-        apiKeyId: ticket.api_key_id,
+        ...Owner.of(ticket),
         visibility: ticket.visibility,
         maxBytes: ticket.max_bytes,
         allowedTypes: ticket.allowed_types ? JSON.parse(ticket.allowed_types) : undefined,
@@ -491,7 +520,7 @@ export class MediaService {
     }
     try {
       const record = await this.upload(stream, {
-        apiKeyId: ticket.api_key_id,
+        ...Owner.of(ticket),
         visibility: ticket.visibility,
         maxBytes: ticket.max_bytes,
         allowedTypes: ticket.allowed_types ? JSON.parse(ticket.allowed_types) : undefined,
@@ -511,49 +540,49 @@ export class MediaService {
   /**
    * Live file by id, optionally scoped to an owner.
    * @param {string} id
-   * @param {string} [apiKeyId]
+   * @param {OwnerRef} [scope]  undefined = any owner (admin keys).
    * @returns {FileRecord}
    */
-  get(id, apiKeyId) {
+  get(id, scope) {
     const f = this.files.byId(id);
-    if (!f || f.deleted_at !== null || (apiKeyId !== undefined && f.api_key_id !== apiKeyId)) throw new MediaError('NOT_FOUND', 'file not found');
+    if (!f || f.deleted_at !== null || !Owner.owns(f, scope)) throw new MediaError('NOT_FOUND', 'file not found');
     return f;
   }
 
   /**
-   * @param {string|null} apiKeyId  null = every key's files (admin keys).
-   * @param {Omit<import('../store/file-store.js').ListQuery, 'apiKeyId'>} q  `deleted`: the trash instead of the live files; `q`/`mime`/`sha256`/`tag` narrow it.
+   * @param {OwnerRef|undefined} scope  undefined = any owner (admin keys), then `apiKeyId`/`endUserId` of `q` may narrow it.
+   * @param {import('../store/file-store.js').ListQuery} q  `deleted`: the trash instead of the live files; `q`/`mime`/`sha256`/`tag` narrow it.
    */
-  list(apiKeyId, q) {
-    return this.files.list({ apiKeyId, ...q });
+  list(scope, q) {
+    return this.files.list(scope ? { ...q, apiKeyId: scope.apiKeyId, endUserId: scope.endUserId ?? null } : q);
   }
 
   /**
    * @param {string} id
-   * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
+   * @param {OwnerRef|undefined} scope  undefined = any owner (admin keys).
    * @param {{ visibility?: Visibility, name?: string, tags?: string[] }} patch  `tags` replaces the whole set.
    * @returns {FileRecord}
    */
-  update(id, apiKeyId, patch) {
-    const f = this.get(id, apiKeyId);
+  update(id, scope, patch) {
+    const f = this.get(id, scope);
     const clean = {
       ...patch,
       ...(patch.name !== undefined ? { name: FileName.sanitize(patch.name, f.mime) } : {}),
       ...(patch.tags !== undefined ? { tags: Tags.normalize(patch.tags) } : {}),
     };
-    this.files.update(id, f.api_key_id, clean, this.now());
-    return this.get(id, apiKeyId);
+    this.files.update(id, Owner.of(f), clean, this.now());
+    return this.get(id, scope);
   }
 
   /**
    * Soft delete; bytes are removed by {@link purge} after the grace period.
    * @param {string} id
-   * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
+   * @param {OwnerRef|undefined} scope  undefined = any owner (admin keys).
    */
-  delete(id, apiKeyId) {
-    const f = this.get(id, apiKeyId);
-    this.files.softDelete(id, f.api_key_id, this.now());
-    this.log.info({ fileId: id, apiKeyId }, 'file soft-deleted');
+  delete(id, scope) {
+    const f = this.get(id, scope);
+    this.files.softDelete(id, Owner.of(f), this.now());
+    this.log.info({ fileId: id, ...Owner.of(f) }, 'file soft-deleted');
   }
 
   /**
@@ -562,12 +591,12 @@ export class MediaService {
    * same two-phase mark/finalize protocol as the grace-period purge, scoped to this one sha256, so a
    * concurrent upload of identical content keeps them (see docs/READINESS.md "Purge/upload race").
    * @param {string} id
-   * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
+   * @param {OwnerRef|undefined} scope  undefined = any owner (admin keys).
    * @returns {Promise<{ bytesRemoved: boolean }>}
    */
-  async purgeNow(id, apiKeyId) {
+  async purgeNow(id, scope) {
     const f = this.files.byId(id);
-    if (!f || (apiKeyId !== undefined && f.api_key_id !== apiKeyId)) throw new MediaError('NOT_FOUND', 'file not found');
+    if (!f || !Owner.owns(f, scope)) throw new MediaError('NOT_FOUND', 'file not found');
     this.files.hardDelete(id, this.now());
     this.files.markOrphanBlobs(f.sha256);
     const confirmed = this.files.finalizeOrphanBlobs(f.sha256);
@@ -578,7 +607,7 @@ export class MediaService {
       if (detached) await this.storage.discardDetached(token);
       bytesRemoved = detached;
     }
-    this.log.info({ fileId: id, apiKeyId, sha256: f.sha256, bytesRemoved }, 'file purged');
+    this.log.info({ fileId: id, ...Owner.of(f), sha256: f.sha256, bytesRemoved }, 'file purged');
     return { bytesRemoved };
   }
 
@@ -586,17 +615,37 @@ export class MediaService {
    * Undo a soft delete within the grace period. The trash does not count against the quota, so the
    * file must fit its owner's quota again (also when an admin key restores it).
    * @param {string} id
-   * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
+   * @param {OwnerRef|undefined} scope  undefined = any owner (admin keys).
    * @returns {FileRecord}
    */
-  restore(id, apiKeyId) {
+  restore(id, scope) {
     const f = this.files.byId(id);
-    if (!f || (apiKeyId !== undefined && f.api_key_id !== apiKeyId)) throw new MediaError('NOT_FOUND', 'file not found');
+    if (!f || !Owner.owns(f, scope)) throw new MediaError('NOT_FOUND', 'file not found');
     if (f.deleted_at !== null) {
-      const release = this.#holdQuota(f.api_key_id, f.size, 'restoring this file');
-      try { this.files.restore(id, f.api_key_id, this.now()); } finally { release(); }
+      const release = this.#holdQuota(Owner.of(f), f.size, { what: 'restoring this file', stored: true });
+      try { this.files.restore(id, Owner.of(f), this.now()); } finally { release(); }
     }
-    return this.get(id, apiKeyId);
+    return this.get(id, scope);
+  }
+
+  /**
+   * Give a file, live or in the trash, to another owner (admin keys): how files uploaded before their
+   * key acted for end users get their user. A live file must fit the new owner's quota.
+   * @param {string} id
+   * @param {{ apiKeyId?: string, endUserId: string|null }} to  Without `apiKeyId` the key stays.
+   * @returns {{ file: FileRecord, previous: OwnerRef }}
+   */
+  assign(id, to) {
+    const f = this.files.byId(id);
+    if (!f) throw new MediaError('NOT_FOUND', 'file not found');
+    const previous = Owner.of(f);
+    const owner = { apiKeyId: to.apiKeyId ?? f.api_key_id, endUserId: to.endUserId };
+    if (Owner.key(owner) !== Owner.key(previous)) {
+      const release = f.deleted_at === null ? this.#holdQuota(owner, f.size, { what: 'this file', stored: true }) : () => {};
+      try { this.files.setOwner(id, owner, this.now()); } finally { release(); }
+      this.log.info({ fileId: id, ...owner, previous }, 'file assigned to another owner');
+    }
+    return { file: /** @type {FileRecord} */ (this.files.byId(id)), previous };
   }
 
   // ---------------------------------------------------------------- delivery

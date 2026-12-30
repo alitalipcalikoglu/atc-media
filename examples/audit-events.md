@@ -20,6 +20,7 @@ One event per completed write request, `outcome: "success"` for 2xx, `outcome: "
 | `atc-media.file.delete` | `DELETE /v1/files/:id` (soft delete) |
 | `atc-media.file.purge` | `DELETE /v1/files/:id?permanent=true` (admin; `denied` when another role tries) |
 | `atc-media.file.restore` | `POST /v1/files/:id/restore` |
+| `atc-media.file.assign` | `PUT /v1/files/:id/owner` (admin; `meta`: `owner`, `endUser`, `previous`) |
 | `atc-media.upload.ticket` | `POST /v1/uploads` (`meta.chunked` carries the chunk plan of a session) |
 | `atc-media.quarantine.delete` | `DELETE /v1/quarantine/:id` |
 | `atc-media.outbox.requeue` | `POST /v1/outbox/dead/requeue` (`meta`: `seqs` or `all`, `requeued`) |
@@ -43,4 +44,4 @@ For `atc-media.upload.ticket` the target is `{ type: "ticket", id: <sha256 hex o
 }
 ```
 
-`meta` carries the request patch or a summary (counts) where useful; secrets never appear in it. Query the audit service by `source=atc-media`, `actionPrefix=atc-media.` or by target to reconstruct what happened to an entity.
+For a key that acts for end users the actor is still the key; `meta.endUser` names the user of a successful request. `meta` carries the request patch or a summary (counts) where useful; secrets never appear in it. Query the audit service by `source=atc-media`, `actionPrefix=atc-media.` or by target to reconstruct what happened to an entity.

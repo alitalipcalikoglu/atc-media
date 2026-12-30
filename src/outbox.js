@@ -44,7 +44,7 @@ export class Outbox {
     const iso = (/** @type {number|null} */ ms) => (ms === null ? null : new Date(ms).toISOString());
     return {
       id: f.id, name: f.name, mime: f.mime, size: f.size, width: f.width, height: f.height, sha256: f.sha256,
-      visibility: f.visibility, owner: f.api_key_id, tags: JSON.parse(f.tags_json ?? '[]'),
+      visibility: f.visibility, owner: f.api_key_id, endUser: f.end_user_id, tags: JSON.parse(f.tags_json ?? '[]'),
       createdAt: iso(f.created_at), deletedAt: iso(f.deleted_at),
     };
   }

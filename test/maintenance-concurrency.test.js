@@ -55,7 +55,7 @@ test('manual trigger and a timer-triggered run overlapping in the same process c
   try {
     const inst = await buildInstance(join(dir, 'media.db'), dir, { prepareStorage: true });
     const f = await inst.service.upload(streamOf('%PDF-1.4 x'), { apiKeyId: 'k', visibility: 'public' });
-    inst.service.delete(f.id, 'k');
+    inst.service.delete(f.id, { apiKeyId: 'k' });
     inst.clock.now += 1;
 
     let concurrentPurges = 0;
@@ -90,7 +90,7 @@ test('two independent Maintenance/MediaService instances sharing the same real D
     const seed = await buildInstance(dbPath, dir, { prepareStorage: true });
     const live = await seed.service.upload(streamOf('%PDF-1.4 live-object'), { apiKeyId: 'k', visibility: 'public' });
     const orphaned = await seed.service.upload(streamOf('%PDF-1.4 soon-to-be-orphaned'), { apiKeyId: 'k', visibility: 'public' });
-    seed.service.delete(orphaned.id, 'k');
+    seed.service.delete(orphaned.id, { apiKeyId: 'k' });
     seed.clock.now += 1;
     seed.db.close();
 

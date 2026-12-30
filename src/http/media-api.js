@@ -5,6 +5,7 @@ import { AuditClient, AuditMetrics } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { MediaError } from '../domain/errors.js';
+import { Owner } from '../domain/owner.js';
 import { Tags } from '../domain/tags.js';
 import { TicketStore } from '../store/ticket-store.js';
 import { ApiKeyAuth } from './api-key-auth.js';
@@ -15,6 +16,7 @@ import { Schemas } from './schemas.js';
 /** @typedef {import('../config.js').Config} Config */
 /** @typedef {import('../domain/media-service.js').MediaService} MediaService */
 /** @typedef {import('../types.js').FileRecord} FileRecord */
+/** @typedef {import('../types.js').OwnerRef} OwnerRef */
 /** @typedef {import('fastify').FastifyInstance} FastifyInstance */
 /** @typedef {import('fastify').FastifyRequest} FastifyRequest */
 
@@ -70,7 +72,7 @@ export const permanentConstraint = {
 
 /**
  * HTTP surface.
- *  - `/v1/*` (API key): upload, metadata, tickets, signing.
+ *  - `/v1/*` (API key, plus `X-User-Id` for a key that acts for end users): upload, metadata, tickets, signing.
  *  - `/v1/uploads/:token` (ticket, browser): direct upload, chunked sessions.
  *  - `/files/:id/:variant` (public or signed): delivery.
  */
@@ -122,6 +124,7 @@ export class MediaApi {
     registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
     app.decorateRequest('apiKeyId', '');
     app.decorateRequest('apiKeyRole', /** @type {any} */ (''));
+    app.decorateRequest('endUserId', null);
     app.setErrorHandler(createErrorHandler(MediaError, {
       extra: (err, _request, reply) => {
         if (err.code === 'FST_ERR_CTP_BODY_TOO_LARGE') { reply.code(413).send({ error: { code: 'TOO_LARGE', message: `the request body exceeds ${MediaApi.JSON_LIMIT} bytes` } }); return true; }
@@ -143,7 +146,7 @@ export class MediaApi {
     registerInfo(app, {
       service: 'atc-media',
       version: this.version,
-      capabilities: ['content-dedup', 'signed-urls', 'ticketed-uploads', 'chunked-uploads', 'soft-delete', 'hard-delete', 'search', 'tags', 'variants', ...(config.clamd ? ['virus-scan'] : []), ...(this.outbox?.enabled ? ['file-events'] : [])],
+      capabilities: ['content-dedup', 'signed-urls', 'ticketed-uploads', 'chunked-uploads', 'soft-delete', 'hard-delete', 'search', 'tags', 'variants', 'end-user-owners', ...(config.clamd ? ['virus-scan'] : []), ...(this.outbox?.enabled ? ['file-events'] : [])],
       schemaVersion: this.db.schemaVersion,
     });
     this.#registerDelivery(app);
@@ -181,6 +184,7 @@ export class MediaApi {
       sha256: f.sha256,
       visibility: f.visibility,
       owner: f.api_key_id,
+      endUser: f.end_user_id,
       tags: JSON.parse(f.tags_json ?? '[]'),
       createdAt: new Date(f.created_at).toISOString(),
       deletedAt: f.deleted_at === null ? null : new Date(f.deleted_at).toISOString(),
@@ -231,10 +235,16 @@ export class MediaApi {
 
   /**
    * Ticketed browser uploads: no API key, the ticket is the credential. One `PUT` for a plain ticket;
-   * for a chunked session: chunk `PUT`s, status, completion and abort.
+   * for a chunked session: chunk `PUT`s, status, completion and abort. The file goes to the owner the
+   * ticket was issued for.
    * @param {FastifyInstance} app
    */
   #registerTicketUpload(app) {
+    // Through the gateway a ticket arrives with the gateway's key and a user: then it must be that user's own.
+    app.addHook('onRequest', this.auth.optional);
+    app.addHook('onRequest', async (request) => {
+      if (request.apiKeyId) this.service.assertTicketOwner(token(request), this.#scope(request));
+    });
     const token = (/** @type {FastifyRequest} */ request) => /** @type {{ token: string }} */ (request.params).token;
     app.put('/v1/uploads/:token', { schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
       const q = /** @type {{ name?: string }} */ (request.query);
@@ -264,17 +274,50 @@ export class MediaApi {
     });
   }
 
+  /** Who a request acts for: its key and, for a key that acts for end users, the user. @param {FastifyRequest} request @returns {OwnerRef} */
+  static #owner(request) {
+    return { apiKeyId: request.apiKeyId, endUserId: request.endUserId };
+  }
+
   /**
-   * The owner filter for a request: `admin` keys (by role, or listed in ADMIN_KEYS) see and manage every key's files.
-   * @param {FastifyRequest} request @returns {string|undefined}
+   * The owner filter for a request: `admin` keys (by role, or listed in ADMIN_KEYS) see and manage every
+   * owner's files, everybody else only their own.
+   * @param {FastifyRequest} request @returns {OwnerRef|undefined}
    */
   #scope(request) {
-    return request.apiKeyRole === 'admin' ? undefined : request.apiKeyId;
+    return request.apiKeyRole === 'admin' ? undefined : MediaApi.#owner(request);
+  }
+
+  /**
+   * Audit config of a write route: `AuditClient.route`, with the end user the key acted for added to `meta`
+   * (the actor is the key).
+   * @param {string} action
+   * @param {import('@atc-web/atc-service-core/audit').AuditRouteConfig['target']} target
+   * @param {(request: any, body: any) => Record<string, unknown>|undefined} [meta]
+   */
+  static #audit(action, target, meta) {
+    return AuditClient.route(action, target, (request, body) => {
+      const own = meta?.(request, body);
+      const { endUserId } = /** @type {FastifyRequest} */ (request);
+      return endUserId === null ? own : { ...own, endUser: endUserId };
+    });
+  }
+
+  /**
+   * The new owner of a file, checked so that somebody can see it afterwards.
+   * @param {FileRecord} f @param {{ owner?: string, endUser: string|null }} body
+   */
+  #newOwner(f, body) {
+    const id = body.owner ?? f.api_key_id;
+    const key = this.config.apiKeys.find((k) => k.id === id);
+    if (!key) throw new MediaError('INVALID_ARGUMENT', `owner "${id}" is not a key in MEDIA_API_KEYS`);
+    if (body.endUser !== null && !ApiKeyAuth.actsForEndUsers(key)) throw new MediaError('INVALID_ARGUMENT', `key "${id}" does not act for end users; endUser must be null`);
+    return { apiKeyId: id, endUserId: body.endUser };
   }
 
   /** @param {Record<string, any>} q */
   static #quarantineView(q) {
-    return { id: q.id, owner: q.api_key_id, name: q.name, mime: q.mime, size: q.size, sha256: q.sha256, signature: q.signature, createdAt: new Date(q.created_at).toISOString() };
+    return { id: q.id, owner: q.api_key_id, endUser: q.end_user_id, name: q.name, mime: q.mime, size: q.size, sha256: q.sha256, signature: q.signature, createdAt: new Date(q.created_at).toISOString() };
   }
 
   /** @param {import('../types.js').OutboxRow} e */
@@ -288,7 +331,8 @@ export class MediaApi {
     await api.register(rateLimit, {
       max: this.config.rateLimitMax,
       timeWindow: '1 minute',
-      keyGenerator: (request) => request.apiKeyId,
+      // One end user's requests must not use up what the others behind the same key may send.
+      keyGenerator: (request) => Owner.key(MediaApi.#owner(request)),
       errorResponseBuilder: (_request, context) => Object.assign(new Error(`rate limit exceeded, retry in ${context.after}`), { statusCode: 429, code: 'RATE_LIMITED' }),
     });
     const s = this.service;
@@ -297,22 +341,23 @@ export class MediaApi {
     const read = { preValidation: ApiKeyAuth.require('read') };
     const write = { preValidation: ApiKeyAuth.require('write') };
     const admin = { preValidation: ApiKeyAuth.require('admin') };
-    await api.register(async (uploads) => MediaApi.streamed(uploads).put('/files', { ...write, config: { audit: AuditClient.route('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility, tags: b?.file?.tags })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
+    await api.register(async (uploads) => MediaApi.streamed(uploads).put('/files', { ...write, config: { audit: MediaApi.#audit('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility, tags: b?.file?.tags })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
       const q = /** @type {{ visibility?: 'public'|'private', name?: string, tags?: string }} */ (request.query);
-      const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { apiKeyId: request.apiKeyId, visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request), tags: Tags.fromCsv(q.tags) });
+      const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { ...MediaApi.#owner(request), visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request), tags: Tags.fromCsv(q.tags) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });
     }));
 
-    api.get('/usage', read, async (request) => s.usage(request.apiKeyId));
+    api.get('/usage', read, async (request) => s.usage(MediaApi.#owner(request)));
 
     api.get('/files', { ...read, schema: { querystring: Schemas.listQuery } }, async (request) => {
-      const q = /** @type {{ limit?: string, cursor?: string, owner?: string, deleted?: string, q?: string, mime?: string, sha256?: string, tag?: string }} */ (request.query);
+      const q = /** @type {{ limit?: string, cursor?: string, owner?: string, endUser?: string, unassigned?: string, deleted?: string, q?: string, mime?: string, sha256?: string, tag?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 20;
-      const scope = this.#scope(request);
+      const unassigned = q.unassigned === 'true';
+      if (unassigned && q.endUser !== undefined) throw new MediaError('INVALID_ARGUMENT', 'endUser and unassigned=true exclude each other');
       // `deleted=true` browses the trash: soft-deleted files still inside DELETE_GRACE_DAYS, restorable by id.
-      const rows = s.list(scope ?? q.owner ?? null, { limit: limit + 1, before: ListCursors.before(q.cursor, ListCursors.isFile), deleted: q.deleted === 'true', q: q.q, mime: q.mime, sha256: q.sha256, tag: q.tag });
+      const rows = s.list(this.#scope(request), { apiKeyId: q.owner, endUserId: unassigned ? null : q.endUser, limit: limit + 1, before: ListCursors.before(q.cursor, ListCursors.isFile), deleted: q.deleted === 'true', q: q.q, mime: q.mime, sha256: q.sha256, tag: q.tag });
       const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: last.created_at, id: last.id }));
       return { items: items.map((f) => this.#view(f)), nextCursor };
     });
@@ -321,23 +366,32 @@ export class MediaApi {
       file: this.#view(s.get(/** @type {{ id: string }} */ (request.params).id, this.#scope(request))),
     }));
 
-    api.patch('/files/:id', { ...write, config: { audit: AuditClient.route('atc-media.file.update', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id }), (r) => ({ patch: r.body })) },  schema: { params: Schemas.idParams, body: Schemas.patchBody } }, async (request) => ({
+    api.patch('/files/:id', { ...write, config: { audit: MediaApi.#audit('atc-media.file.update', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id }), (r) => ({ patch: r.body })) },  schema: { params: Schemas.idParams, body: Schemas.patchBody } }, async (request) => ({
       file: this.#view(s.update(/** @type {{ id: string }} */ (request.params).id, this.#scope(request), /** @type {any} */ (request.body))),
     }));
 
-    api.delete('/files/:id', { ...write, config: { audit: AuditClient.route('atc-media.file.delete', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams, querystring: Schemas.deleteQuery } }, async (request, reply) => {
+    api.delete('/files/:id', { ...write, config: { audit: MediaApi.#audit('atc-media.file.delete', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams, querystring: Schemas.deleteQuery } }, async (request, reply) => {
       s.delete(/** @type {{ id: string }} */ (request.params).id, this.#scope(request));
       return reply.code(204).send();
     });
 
     // `?permanent=true`: the same path, routed by the constraint above to an admin-only hard delete with its own audit action.
-    api.delete('/files/:id', { constraints: { permanent: 'true' }, ...admin, config: { audit: AuditClient.route('atc-media.file.purge', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams, querystring: Schemas.deleteQuery } }, async (request, reply) => {
+    api.delete('/files/:id', { constraints: { permanent: 'true' }, ...admin, config: { audit: MediaApi.#audit('atc-media.file.purge', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams, querystring: Schemas.deleteQuery } }, async (request, reply) => {
       await s.purgeNow(/** @type {{ id: string }} */ (request.params).id, this.#scope(request));
       return reply.code(204).send();
     });
 
+    // How a file gets another owner; the only way to give one uploaded before its key acted for end users to its user.
+    api.put('/files/:id/owner', { ...admin, config: { audit: MediaApi.#audit('atc-media.file.assign', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id }), (_r, b) => ({ owner: b?.file?.owner, endUser: b?.file?.endUser, previous: b?.previous })) }, schema: { params: Schemas.idParams, body: Schemas.ownerBody } }, async (request) => {
+      const { id } = /** @type {{ id: string }} */ (request.params);
+      const f = this.files.byId(id);
+      if (!f) throw new MediaError('NOT_FOUND', 'file not found');
+      const { file, previous } = s.assign(id, this.#newOwner(f, /** @type {any} */ (request.body)));
+      return { file: this.#view(file), previous: { owner: previous.apiKeyId, endUser: previous.endUserId ?? null } };
+    });
+
     // Not idempotent on purpose: the answer carries signed URLs, which must never sit in the replay store.
-    api.post('/files/:id/restore', { ...write, config: { audit: AuditClient.route('atc-media.file.restore', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams } }, async (request) => ({
+    api.post('/files/:id/restore', { ...write, config: { audit: MediaApi.#audit('atc-media.file.restore', (r) => ({ type: 'file', id: /** @type {any} */ (r.params).id })) },  schema: { params: Schemas.idParams } }, async (request) => ({
       file: this.#view(s.restore(/** @type {{ id: string }} */ (request.params).id, this.#scope(request))),
     }));
 
@@ -348,9 +402,9 @@ export class MediaApi {
       return { urls: s.urls(f, ttl) };
     });
 
-    api.post('/uploads', { ...write, config: { audit: AuditClient.route('atc-media.upload.ticket', (_r, b) => ({ type: 'ticket', id: TicketStore.hash(b.token) }), (_r, b) => (b?.chunked ? { chunked: b.chunked } : undefined)) },  schema: { body: Schemas.ticketBody } }, async (request, reply) => {
+    api.post('/uploads', { ...write, config: { audit: MediaApi.#audit('atc-media.upload.ticket', (_r, b) => ({ type: 'ticket', id: TicketStore.hash(b.token) }), (_r, b) => (b?.chunked ? { chunked: b.chunked } : undefined)) },  schema: { body: Schemas.ticketBody } }, async (request, reply) => {
       const body = /** @type {any} */ (request.body ?? {});
-      const t = s.createTicket({ apiKeyId: request.apiKeyId, ...body });
+      const t = s.createTicket({ ...body, ...MediaApi.#owner(request) });
       return reply.code(201).send({ ...t, expiresAt: new Date(t.expiresAt).toISOString(), method: 'PUT' });
     });
 
@@ -362,7 +416,7 @@ export class MediaApi {
       return { items: items.map((x) => MediaApi.#quarantineView(x)), nextCursor };
     });
 
-    api.delete('/quarantine/:id', { ...admin, config: { audit: AuditClient.route('atc-media.quarantine.delete', (r) => ({ type: 'quarantine', id: /** @type {any} */ (r.params).id })) }, schema: { params: Schemas.quarantineParams } }, async (request, reply) => {
+    api.delete('/quarantine/:id', { ...admin, config: { audit: MediaApi.#audit('atc-media.quarantine.delete', (r) => ({ type: 'quarantine', id: /** @type {any} */ (r.params).id })) }, schema: { params: Schemas.quarantineParams } }, async (request, reply) => {
       await s.deleteQuarantined(/** @type {{ id: string }} */ (request.params).id);
       return reply.code(204).send();
     });
@@ -375,12 +429,16 @@ export class MediaApi {
       const r = outbox.listDead({ limit: q.limit ? Number(q.limit) : 50, cursor: q.cursor });
       return { items: r.items.map(MediaApi.#deadEventView), nextCursor: r.nextCursor };
     });
-    api.post('/outbox/dead/requeue', { ...admin, config: { audit: AuditClient.route('atc-media.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: outbox.requeueDead(/** @type {any} */ (request.body)) }));
+    api.post('/outbox/dead/requeue', { ...admin, config: { audit: MediaApi.#audit('atc-media.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: outbox.requeueDead(/** @type {any} */ (request.body)) }));
   }
 
   /** @param {FastifyInstance} ops */
   #registerMetrics(ops) {
     ops.addHook('onRequest', this.auth.hook);
+    // Totals over every owner; a key that acts for end users is as public as its application.
+    ops.addHook('onRequest', async (request) => {
+      if (request.endUserId !== null) throw new MediaError('FORBIDDEN', 'a key that acts for end users may not read the metrics');
+    });
     ops.get('/metrics', { logLevel: 'warn' }, async (_request, reply) => {
       const st = this.files.stats();
       reply.type('text/plain; version=0.0.4; charset=utf-8');

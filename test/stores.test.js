@@ -19,26 +19,26 @@ test('FileStore shares blobs between files, soft-deletes, purges and reports orp
   assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10 }).map((f) => f.id), [f2.id, f1.id]);
   assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, before: { createdAt: f2.created_at, id: f2.id } }).map((f) => f.id), [f1.id]);
 
-  assert.equal(files.update(f1.id, 'k', { visibility: 'private', name: 'renamed.png' }), true);
+  assert.equal(files.update(f1.id, { apiKeyId: 'k' }, { visibility: 'private', name: 'renamed.png' }), true);
   assert.equal(files.byId(f1.id)?.visibility, 'private');
   assert.equal(files.byId(f1.id)?.name, 'renamed.png');
-  assert.equal(files.update(f1.id, 'other', { visibility: 'public' }), false, 'owner scoped');
+  assert.equal(files.update(f1.id, { apiKeyId: 'other' }, { visibility: 'public' }), false, 'owner scoped');
 
-  assert.equal(files.softDelete(f1.id, 'other', 5000), false);
-  assert.equal(files.softDelete(f1.id, 'k', 5000), true);
-  assert.equal(files.softDelete(f1.id, 'k', 5000), false);
+  assert.equal(files.softDelete(f1.id, { apiKeyId: 'other' }, 5000), false);
+  assert.equal(files.softDelete(f1.id, { apiKeyId: 'k' }, 5000), true);
+  assert.equal(files.softDelete(f1.id, { apiKeyId: 'k' }, 5000), false);
   assert.equal(files.byId(f1.id)?.deleted_at, 5000);
   assert.equal(files.list({ apiKeyId: 'k', limit: 10 }).length, 1);
-  assert.equal(files.restore(f1.id, 'k'), true);
-  assert.equal(files.softDelete(f1.id, 'k', 5000), true);
+  assert.equal(files.restore(f1.id, { apiKeyId: 'k' }), true);
+  assert.equal(files.softDelete(f1.id, { apiKeyId: 'k' }, 5000), true);
 
   assert.equal(files.purgeExpiredFiles(5000), 0, 'not strictly before');
   assert.equal(files.purgeExpiredFiles(5001), 1, 'blob still referenced by f2');
   assert.equal(files.byId(f1.id), undefined);
   files.markOrphanBlobs();
   assert.deepEqual(files.finalizeOrphanBlobs(), [], 'blob still referenced by f2, never marked orphan');
-  files.softDelete(f2.id, 'k', 6000);
-  files.softDelete(f3.id, 'other', 6000);
+  files.softDelete(f2.id, { apiKeyId: 'k' }, 6000);
+  files.softDelete(f3.id, { apiKeyId: 'other' }, 6000);
   assert.equal(files.purgeExpiredFiles(7000), 2);
   files.markOrphanBlobs();
   assert.deepEqual(files.finalizeOrphanBlobs().sort(), [SHA_A, SHA_B]);
@@ -49,7 +49,7 @@ test('FileStore shares blobs between files, soft-deletes, purges and reports orp
 test('FileStore: markOrphanBlobs/finalizeOrphanBlobs — reclaim (a fresh createFile for the same sha) clears the mark, finalize then leaves that row alone', () => {
   const files = new FileStore(testDb());
   const f = files.createFile({ apiKeyId: 'k', blob: blob(SHA_A), name: 'a.png', visibility: 'public' }, 1000);
-  files.softDelete(f.id, 'k', 2000);
+  files.softDelete(f.id, { apiKeyId: 'k' }, 2000);
   assert.equal(files.purgeExpiredFiles(2001), 1, 'file gone, blob now orphaned');
   files.markOrphanBlobs();
   assert.equal(files.blob(SHA_A)?.delete_token != null, true, 'marked');
@@ -65,7 +65,7 @@ test('FileStore: markOrphanBlobs/finalizeOrphanBlobs — reclaim (a fresh create
 test('FileStore: finalizeOrphanBlobs is idempotent and picks up a mark left by an earlier, crashed pass', () => {
   const files = new FileStore(testDb());
   const f = files.createFile({ apiKeyId: 'k', blob: blob(SHA_A), name: 'a.png', visibility: 'public' }, 1000);
-  files.softDelete(f.id, 'k', 2000);
+  files.softDelete(f.id, { apiKeyId: 'k' }, 2000);
   files.purgeExpiredFiles(2001);
   files.markOrphanBlobs(); // simulates a pass that marked, then "crashed" before ever finalizing
   assert.deepEqual(files.finalizeOrphanBlobs(), [SHA_A], 'a later pass finalizes the leftover mark');
@@ -80,11 +80,11 @@ test('FileStore: tags are stored sorted, replaced as a set, searchable, and remo
   assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'report' }).map((x) => x.id), [f.id]);
   assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'report', tag: 'nope' }), []);
   assert.deepEqual(files.list({ apiKeyId: null, limit: 10, mime: 'image/png', sha256: SHA_A }).map((x) => x.id), [f.id]);
-  assert.equal(files.update(f.id, 'k', { tags: ['archive'], name: 'Old Report.pdf' }), true);
+  assert.equal(files.update(f.id, { apiKeyId: 'k' }, { tags: ['archive'], name: 'Old Report.pdf' }), true);
   assert.deepEqual(JSON.parse(files.byId(f.id)?.tags_json ?? ''), ['archive']);
   assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'old rep' }).length, 1);
   assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'quarterly' }), []);
-  assert.equal(files.update(f.id, 'other', { tags: ['x'] }), false, 'owner scoped');
+  assert.equal(files.update(f.id, { apiKeyId: 'other' }, { tags: ['x'] }), false, 'owner scoped');
   assert.deepEqual(JSON.parse(files.byId(f.id)?.tags_json ?? ''), ['archive']);
   assert.equal(files.hardDelete(f.id, 2000)?.id, f.id);
   assert.equal(files.byId(f.id), undefined);

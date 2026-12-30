@@ -5,6 +5,15 @@
  * @property {string} id
  * @property {string} secret
  * @property {'read'|'write'|'readwrite'|'admin'} role  The platform scheme; `readwrite` when the entry names none, `admin` for ids in `ADMIN_KEYS`.
+ * @property {string[]|null} [scopes]  Flags of the entry's 4th field; `enduser` marks a key that acts for end users.
+ */
+
+/**
+ * The owner of a file: an API key and, for a key that acts for end users, one of its users. Null (or
+ * left out) means the key itself.
+ * @typedef {object} OwnerRef
+ * @property {string} apiKeyId
+ * @property {string|null} [endUserId]
  */
 
 /**
@@ -37,7 +46,7 @@
  * @property {number} variantWaitTimeoutMs    Bound on how long a new (non-deduped) generation waits for a free slot.
  * @property {number} maxUploadBytes
  * @property {Record<string, number>} keyMaxUploadBytes  Per-key override of maxUploadBytes (key id to bytes).
- * @property {Record<string, number>} keyQuotaBytes      Per-key storage quota: bytes of live files the key may own.
+ * @property {Record<string, number>} keyQuotaBytes      Per-key storage quota: bytes of live files the key, or each end user of a key that acts for them, may own.
  * @property {number} defaultQuotaBytes   Quota of keys without their own; 0 = unlimited.
  * @property {number} minFreeBytes        Uploads are refused while the data volume has less free space; 0 = no check.
  * @property {number} maxImagePixels
@@ -69,7 +78,7 @@
  * @typedef {object} BlobRow
  * @property {string} sha256
  * @property {number} size
- * @property {string} mime
+ * @property {string} mime          Type of the first upload of these bytes; a file has its own.
  * @property {number|null} width
  * @property {number|null} height
  * @property {number} created_at
@@ -80,7 +89,9 @@
  * @typedef {object} FileRow
  * @property {string} id
  * @property {string} api_key_id
+ * @property {string|null} end_user_id  The user the key acted for; null for the key's own files.
  * @property {string} blob_sha256
+ * @property {string} mime          Sniffed type of this upload; the same bytes may be stored under another one by someone else.
  * @property {string} name          Sanitised original file name.
  * @property {Visibility} visibility
  * @property {number} created_at
@@ -88,12 +99,13 @@
  * @property {string} [name_norm]   Lower-cased name, the column `q=` searches.
  */
 
-/** Joined file + blob row returned by FileStore reads; `tags_json` is the sorted JSON array of the file's tags. @typedef {FileRow & Omit<BlobRow, 'created_at'> & { tags_json: string }} FileRecord */
+/** Joined file + blob row returned by FileStore reads; `tags_json` is the sorted JSON array of the file's tags. @typedef {FileRow & Omit<BlobRow, 'created_at'|'mime'> & { tags_json: string }} FileRecord */
 
 /**
  * @typedef {object} TicketRow
  * @property {string} token_hash
  * @property {string} api_key_id
+ * @property {string|null} end_user_id
  * @property {Visibility} visibility
  * @property {number} max_bytes
  * @property {string|null} allowed_types  JSON array or null = service default.

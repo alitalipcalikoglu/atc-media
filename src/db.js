@@ -119,5 +119,24 @@ export class Database extends CoreDatabase {
     CREATE INDEX outbox_sent ON outbox (sent_at) WHERE sent_at IS NOT NULL;
     CREATE INDEX upload_tickets_key ON upload_tickets (api_key_id);
     `,
+    // 6: v1.46. The owner is the key plus the end user it acted for. Earlier rows keep NULL: a file
+    // uploaded through a key that acts for end users has no known user, so only admin keys see it.
+    // files.mime: the type of each upload, so storing bytes someone else has does not show their type.
+    `
+    ALTER TABLE files ADD COLUMN end_user_id TEXT;
+    ALTER TABLE files ADD COLUMN mime TEXT;
+    UPDATE files SET mime = (SELECT b.mime FROM blobs b WHERE b.sha256 = files.blob_sha256);
+    CREATE INDEX files_owner_user ON files (api_key_id, end_user_id, created_at DESC, id DESC);
+    CREATE INDEX files_end_user ON files (end_user_id, created_at DESC, id DESC) WHERE end_user_id IS NOT NULL;
+    DROP INDEX blobs_mime;
+    CREATE INDEX files_mime ON files (mime);
+
+    ALTER TABLE upload_tickets ADD COLUMN end_user_id TEXT;
+    DROP INDEX upload_tickets_key;
+    CREATE INDEX upload_tickets_owner ON upload_tickets (api_key_id, end_user_id);
+
+    ALTER TABLE quarantine ADD COLUMN end_user_id TEXT;
+    CREATE INDEX quarantine_owner ON quarantine (api_key_id, end_user_id);
+    `,
   ];
 }

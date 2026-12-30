@@ -12,6 +12,10 @@ MIN_FREE_BYTES=2147483648                                      # refuse uploads 
 
 The bytes of the live files a key owns. Each file counts its full size, also when its bytes are shared with another file (deduplication saves disk, it does not give anyone extra quota). Soft-deleted files stop counting at once. Chunks of open upload sessions count when the next chunk is checked, until the session is completed, aborted or swept after its expiry; `usedBytes` of `/v1/usage` shows files only. Image variants are not counted (they are derived and regenerable).
 
+## Keys that act for end users
+
+For a key with the `enduser` flag the number is the quota of **each user**, and startup requires one. An end user is not a trusted caller, so their trash and quarantined uploads (`retainedBytes`) may hold at most one more quota; what is above that counts against new uploads until the grace period removes it. The sum over all users is not limited here: set `MIN_FREE_BYTES`, and limit registrations.
+
 ## What happens at the limit
 
 An upload that would take the key over its quota is refused (nothing is kept) with `507`, usually while it streams. Of several uploads running at the same time only those that fit together are stored:
@@ -28,11 +32,11 @@ Bringing a file back from the trash (`POST /v1/files/:id/restore`) is checked th
 
 ```bash
 curl -s -H "Authorization: Bearer $KEY" $MEDIA/v1/usage
-# { "keyId": "atc-export", "usedBytes": 2310000000, "quotaBytes": 5368709120, "maxUploadBytes": 20971520 }
+# { "keyId": "atc-export", "endUser": null, "usedBytes": 2310000000, "retainedBytes": 0, "quotaBytes": 5368709120, "maxUploadBytes": 20971520 }
 ```
 
 `/metrics` has `media_stored_bytes` (all originals) and, with `MIN_FREE_BYTES` set, `media_storage_free_bytes`.
 
 Pitfalls:
 - Another service's quota (export files, backups, rendered PDFs) fills up silently: the service records the upload failure (`media_error` on a backup, a failed export job). Watch `usedBytes` against `quotaBytes`.
-- A quota is per key id: two services sharing a key share the quota.
+- A quota is per key id: two services sharing a key share the quota (unless it acts for end users, then each user has one).

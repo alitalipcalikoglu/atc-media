@@ -9,6 +9,7 @@ Scenario-driven walkthroughs of every feature. Requests to `/v1/*` need `Authori
 | [Private files and signed URLs](private-files-and-signed-urls.md) | Time-limited signatures, refreshing them, switching visibility |
 | [Direct browser uploads with tickets](browser-upload-tickets.md) | Backend issues a ticket, the page uploads without proxying, CORS |
 | [Manage files](manage-files.md) | List, get, rename, soft delete, trash, restore, permanent delete |
+| [Files of end users](end-user-files.md) | A gateway key with the `enduser` flag, `X-User-Id`, per-user quota, assigning older files |
 | [Search and tags](search-and-tags.md) | `q=`, `mime=`, `sha256=`, `tag=` filters; tags on upload and PATCH |
 | [Chunked (resumable) uploads](chunked-uploads.md) | Sessions with `totalBytes`, parallel chunks, resume, complete, abort, expiry |
 | [Image normalisation and limits](image-normalisation.md) | EXIF stripping, orientation, pixel bombs, dedupe |

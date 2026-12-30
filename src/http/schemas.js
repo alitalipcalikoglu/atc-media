@@ -1,4 +1,5 @@
 import { Ids } from '@atc-web/atc-service-core/ids';
+import { Owner } from '../domain/owner.js';
 import { Tags } from '../domain/tags.js';
 /** JSON Schemas for the HTTP surface. */
 export class Schemas {
@@ -12,6 +13,9 @@ export class Schemas {
   static visibility = { type: 'string', enum: ['public', 'private'] };
   static name = { type: 'string', minLength: 1, maxLength: 255 };
   static mimeList = { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string', pattern: '^[a-z]+/[a-z0-9.+-]+$' } };
+
+  static keyId = { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' };
+  static endUserId = { type: 'string', pattern: Owner.END_USER_PATTERN };
 
   static idParams = { type: 'object', properties: { id: Schemas.fileId }, required: ['id'] };
   static idVariantParams = { type: 'object', properties: { id: Schemas.fileId, variant: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,31}$' } }, required: ['id', 'variant'] };
@@ -30,7 +34,7 @@ export class Schemas {
   static listQuery = {
     type: 'object', additionalProperties: false,
     properties: {
-      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 512 }, owner: { type: 'string', pattern: '^[A-Za-z0-9_.-]{1,64}$' }, deleted: { type: 'string', enum: ['true', 'false'] },
+      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 512 }, owner: Schemas.keyId, endUser: Schemas.endUserId, unassigned: { type: 'string', enum: ['true', 'false'] }, deleted: { type: 'string', enum: ['true', 'false'] },
       q: { type: 'string', minLength: 1, maxLength: 120 }, mime: Schemas.mime, sha256: Schemas.sha256, tag: Schemas.tag,
     },
   };
@@ -56,6 +60,11 @@ export class Schemas {
       totalBytes: { type: 'integer', minimum: 1 },
       chunkSize: { type: 'integer', minimum: 1 },
     },
+  };
+  /** `endUser` is required and may be null, so leaving it out by mistake never takes a file from its user. */
+  static ownerBody = {
+    type: 'object', additionalProperties: false, required: ['endUser'],
+    properties: { owner: Schemas.keyId, endUser: { anyOf: [Schemas.endUserId, { type: 'null' }] } },
   };
   static patchBody = {
     type: 'object', additionalProperties: false, minProperties: 1,

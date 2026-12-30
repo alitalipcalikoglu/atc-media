@@ -33,7 +33,7 @@ curl -s "$MEDIA/v1/files?q=hero&deleted=true"          -H "Authorization: Bearer
 - `mime` is the sniffed type, never the client's `Content-Type`.
 - `sha256` answers "where else is this content": two uploads of identical bytes are two files sharing one blob.
 - Paging is unchanged: `limit` (1..100) and `nextCursor`; send the same filters with the cursor.
-- Scope is unchanged: a key sees its own files, an admin key every key's (`owner` narrows).
+- Scope is unchanged: a key sees its own files, an admin key every key's (`owner`, `endUser` and `unassigned=true` narrow).
 
 ## Dedupe awareness with tags
 

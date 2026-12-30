@@ -52,7 +52,7 @@ test('complete: a chunk damaged or lost on disk is named and can be sent again; 
       damage();
       await assert.rejects(t.service.completeUpload(token), (/** @type {any} */ e) => e.code === 'UPLOAD_INCOMPLETE' && assert.deepEqual(e.details.missing, [1]) === undefined);
       assert.deepEqual(t.service.uploadStatus(token).received, [0, 2]);
-      assert.equal(t.files.usedBytes('test'), 0);
+      assert.equal(t.files.usedBytes({ apiKeyId: 'test' }), 0);
       await t.service.putChunk(token, 1, streamOf(parts[1]));
     }
     assert.equal((await t.service.completeUpload(token)).sha256, sha(bytes));
@@ -64,7 +64,7 @@ test('quota: of several concurrent uploads only those that fit together are stor
   try {
     const results = await Promise.all(Array.from({ length: 6 }, () => outcome(t.service.upload(streamOf(pdf(60_000)), { apiKeyId: 'other' }))));
     assert.deepEqual([results.filter((r) => r === 'ok').length, results.filter((r) => r === 'QUOTA_EXCEEDED').length], [3, 3]);
-    assert.equal(t.files.usedBytes('other'), 180_000);
+    assert.equal(t.files.usedBytes({ apiKeyId: 'other' }), 180_000);
     assert.equal(filesIn(join(t.dir, 'objects')), 3);
     assert.equal(await outcome(t.service.upload(streamOf(pdf(20_000)), { apiKeyId: 'other' })), 'ok', 'refused uploads hold nothing back');
   } finally { t.cleanup(); }
@@ -110,14 +110,14 @@ test('durability: content and directory entries are flushed before the file is r
   try {
     /** @type {string[]} */ let dirs = [];
     const sync = t.storage.syncDir?.bind(t.storage);
-    t.storage.syncDir = async (dir) => { assert.equal(t.files.usedBytes('test'), used, 'not recorded yet'); dirs.push(dir); await sync(dir); };
+    t.storage.syncDir = async (dir) => { assert.equal(t.files.usedBytes({ apiKeyId: 'test' }), used, 'not recorded yet'); dirs.push(dir); await sync(dir); };
     const bytes = pdf(5000);
     let used = 0;
     for (const _ of [1, 2]) {
       dirs = [];
       const before = flushed.mock.callCount();
       const r = await t.service.upload(streamOf(bytes), { apiKeyId: 'test' });
-      used = t.files.usedBytes('test');
+      used = t.files.usedBytes({ apiKeyId: 'test' });
       assert.ok(flushed.mock.callCount() > before, 'the content');
       assert.ok(dirs.some((d) => readdirSync(d).includes(r.sha256)) && dirs.includes(join(t.dir, 'objects')), dirs.join());
     }
@@ -137,14 +137,14 @@ test('a crash during an upload or complete: the ticket works again after the sta
     const complete = t.tickets.complete.bind(t.tickets);
     t.tickets.complete = () => { throw new Error('disk I/O error'); };
     await assert.rejects(t.service.completeUpload(token), /disk I\/O error/);
-    assert.equal(t.files.usedBytes('test'), 0);
+    assert.equal(t.files.usedBytes({ apiKeyId: 'test' }), 0);
     t.tickets.complete = complete;
     // Leftover chunk files do not turn a stored file into an error the client would retry.
     t.storage.discardChunks = async () => { throw new Error('EIO'); };
     assert.equal((await t.service.completeUpload(token)).sha256, sha(bytes));
     assert.equal(t.service.recover().tickets, 0, 'a used ticket stays used');
     await assert.rejects(t.service.completeUpload(token), code('INVALID_TICKET'));
-    assert.equal(t.tickets.stagedBytes('test'), 0);
+    assert.equal(t.tickets.stagedBytes({ apiKeyId: 'test' }), 0);
   } finally { t.cleanup(); }
 });
 
@@ -177,7 +177,7 @@ test('a chunk still on its way when its session is aborted or completed leaves n
       const late = Readable.from((async function* () { yield a.subarray(0, 10); await (end === 'abort' ? t.service.abortUpload(token) : t.service.completeUpload(token)); yield a.subarray(10); })());
       await assert.rejects(t.service.putChunk(token, 0, late), (/** @type {any} */ e) => ['INVALID_TICKET', 'STREAM_ERROR'].includes(e.code));
       assert.equal(filesIn(join(t.dir, 'uploads')), 0, end);
-      assert.equal(t.tickets.stagedBytes('test'), 0);
+      assert.equal(t.tickets.stagedBytes({ apiKeyId: 'test' }), 0);
     }
   } finally { t.cleanup(); }
 });

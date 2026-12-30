@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 /** @typedef {import('../types.js').TicketRow} TicketRow */
 /** @typedef {import('../types.js').ChunkRow} ChunkRow */
 /** @typedef {import('../types.js').Visibility} Visibility */
+/** @typedef {import('../types.js').OwnerRef} OwnerRef */
 
 /**
  * Single-use, expiring upload tickets that let a browser upload directly without an API key. A
@@ -11,13 +12,13 @@ import { createHash, randomBytes } from 'node:crypto';
  * (`upload_chunks`) and assembled by `MediaService#completeUpload`.
  */
 export class TicketStore {
-  static COLUMNS = 'token_hash, api_key_id, visibility, max_bytes, allowed_types, name, expires_at, used_at, file_id, created_at, total_bytes, chunk_size, tags';
+  static COLUMNS = 'token_hash, api_key_id, end_user_id, visibility, max_bytes, allowed_types, name, expires_at, used_at, file_id, created_at, total_bytes, chunk_size, tags';
 
   /** @param {Database} db */
   constructor(db) {
     const C = TicketStore.COLUMNS;
     this.stmt = {
-      insert: db.prepare(`INSERT INTO upload_tickets (token_hash, api_key_id, visibility, max_bytes, allowed_types, name, expires_at, created_at, total_bytes, chunk_size, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      insert: db.prepare(`INSERT INTO upload_tickets (token_hash, api_key_id, end_user_id, visibility, max_bytes, allowed_types, name, expires_at, created_at, total_bytes, chunk_size, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       live: db.prepare(`SELECT ${C} FROM upload_tickets WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`),
       claim: db.prepare(`UPDATE upload_tickets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`),
       release: db.prepare(`UPDATE upload_tickets SET used_at = NULL WHERE token_hash = ? AND file_id IS NULL`),
@@ -31,7 +32,7 @@ export class TicketStore {
       chunkUpsert: db.prepare('INSERT INTO upload_chunks (token_hash, idx, size, sha256, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (token_hash, idx) DO UPDATE SET size = excluded.size, sha256 = excluded.sha256, created_at = excluded.created_at'),
       chunks: db.prepare('SELECT idx, size, sha256, created_at FROM upload_chunks WHERE token_hash = ? ORDER BY idx'),
       chunkDelete: db.prepare('DELETE FROM upload_chunks WHERE token_hash = ? AND idx = ? AND sha256 = ?'),
-      stagedBytes: db.prepare('SELECT COALESCE(SUM(c.size), 0) AS n FROM upload_tickets t JOIN upload_chunks c ON c.token_hash = t.token_hash WHERE t.api_key_id = ?'),
+      stagedBytes: db.prepare('SELECT COALESCE(SUM(c.size), 0) AS n FROM upload_tickets t JOIN upload_chunks c ON c.token_hash = t.token_hash WHERE t.api_key_id = ? AND t.end_user_id IS ?'),
       chunksDelete: db.prepare('DELETE FROM upload_chunks WHERE token_hash = ?'),
       openChunked: db.prepare('SELECT COUNT(*) AS n FROM upload_tickets WHERE total_bytes IS NOT NULL AND file_id IS NULL AND expires_at > ?'),
     };
@@ -48,14 +49,14 @@ export class TicketStore {
   }
 
   /**
-   * @param {{ apiKeyId: string, visibility: Visibility, maxBytes: number, allowedTypes: string[]|null, name: string|null, ttlMs: number, totalBytes?: number|null, chunkSize?: number|null, tags?: string[]|null }} t
+   * @param {OwnerRef & { visibility: Visibility, maxBytes: number, allowedTypes: string[]|null, name: string|null, ttlMs: number, totalBytes?: number|null, chunkSize?: number|null, tags?: string[]|null }} t
    * @param {number} [now]
    * @returns {{ token: string, expiresAt: number }}
    */
   create(t, now = Date.now()) {
     const token = randomBytes(32).toString('base64url');
     const expiresAt = now + t.ttlMs;
-    this.stmt.insert.run(TicketStore.hash(token), t.apiKeyId, t.visibility, t.maxBytes, t.allowedTypes ? JSON.stringify(t.allowedTypes) : null, t.name, expiresAt, now,
+    this.stmt.insert.run(TicketStore.hash(token), t.apiKeyId, t.endUserId ?? null, t.visibility, t.maxBytes, t.allowedTypes ? JSON.stringify(t.allowedTypes) : null, t.name, expiresAt, now,
       t.totalBytes ?? null, t.chunkSize ?? null, t.tags?.length ? JSON.stringify(t.tags) : null);
     return { token, expiresAt };
   }
@@ -69,6 +70,12 @@ export class TicketStore {
   live(token, now = Date.now()) {
     if (!TicketStore.looksValid(token)) return undefined;
     return /** @type {TicketRow|undefined} */ (this.stmt.live.get(TicketStore.hash(token), now));
+  }
+
+  /** The ticket behind a token in any state, for the ownership check. @param {string} token @returns {TicketRow|undefined} */
+  find(token) {
+    if (!TicketStore.looksValid(token)) return undefined;
+    return /** @type {TicketRow|undefined} */ (this.stmt.byHash.get(TicketStore.hash(token)));
   }
 
   /**
@@ -140,9 +147,9 @@ export class TicketStore {
     this.stmt.chunkDelete.run(tokenHash, c.idx, c.sha256);
   }
 
-  /** Bytes of the chunks a key has sent to sessions that are not completed, expired ones included until maintenance removes them. @param {string} apiKeyId */
-  stagedBytes(apiKeyId) {
-    return Number(/** @type {{ n: number }} */ (this.stmt.stagedBytes.get(apiKeyId)).n);
+  /** Bytes of the chunks an owner has sent to sessions that are not completed, expired ones included until maintenance removes them. @param {OwnerRef} owner */
+  stagedBytes(owner) {
+    return Number(/** @type {{ n: number }} */ (this.stmt.stagedBytes.get(owner.apiKeyId, owner.endUserId ?? null)).n);
   }
 
   /** Hashes of expired chunked sessions whose chunk files may still be on disk. @param {number} now @returns {string[]} */

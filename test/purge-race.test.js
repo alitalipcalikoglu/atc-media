@@ -24,7 +24,7 @@ test('Test C — mark then reclaim: A marks the object orphaned, B (a fresh uplo
   try {
     // Seed: an old file referencing content X, soft-deleted and past its grace period.
     const old = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(old.id, 'k');
+    t.service.delete(old.id, { apiKeyId: 'k' });
     t.clock.now += 1;
 
     // --- A: purge selects the orphan (phase 1 only — does NOT finalize/delete yet) ---
@@ -54,7 +54,7 @@ test('the same race, one step later: B\'s upload starts a brand-new row (A alrea
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const old = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(old.id, 'k');
+    t.service.delete(old.id, { apiKeyId: 'k' });
     t.clock.now += 1;
     t.files.purgeExpiredFiles(t.clock.now);
     t.files.markOrphanBlobs();
@@ -116,7 +116,7 @@ test('Test A — finalize completes, then a full upload of the same content comp
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const old = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(old.id, 'k');
+    t.service.delete(old.id, { apiKeyId: 'k' });
     t.clock.now += 1;
 
     // --- purge: mark + finalize — DB row gone, physical step not yet reached ---
@@ -148,7 +148,7 @@ test('Test B — the stale purge\'s physical detach happens first, then a fresh 
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const old = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(old.id, 'k');
+    t.service.delete(old.id, { apiKeyId: 'k' });
     t.clock.now += 1;
 
     t.files.purgeExpiredFiles(t.clock.now);
@@ -177,7 +177,7 @@ test('Test D — a second generation of the same content exists; re-running purg
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const gen1 = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(gen1.id, 'k');
+    t.service.delete(gen1.id, { apiKeyId: 'k' });
     t.clock.now += 1;
 
     // Generation 1 fully purged: DB row gone, bytes detached and discarded — nothing left of it.
@@ -205,7 +205,7 @@ test('crash window: mark landed but the process crashed before finalize — a LA
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const f = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(f.id, 'k');
+    t.service.delete(f.id, { apiKeyId: 'k' });
     t.clock.now += 1;
     t.files.purgeExpiredFiles(t.clock.now);
     t.files.markOrphanBlobs();
@@ -223,7 +223,7 @@ test('crash window: DB finalize confirmed, crash before the physical quarantine 
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const f = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(f.id, 'k');
+    t.service.delete(f.id, { apiKeyId: 'k' });
     t.clock.now += 1;
     t.files.purgeExpiredFiles(t.clock.now);
     t.files.markOrphanBlobs();
@@ -239,7 +239,7 @@ test('crash window: detachForDelete succeeded (bytes quarantined), crash before 
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const f = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(f.id, 'k');
+    t.service.delete(f.id, { apiKeyId: 'k' });
     t.clock.now += 1;
     t.files.purgeExpiredFiles(t.clock.now);
     t.files.markOrphanBlobs();
@@ -275,8 +275,8 @@ test('purge: storage.detachForDelete() throwing for one blob never aborts cleanu
   try {
     const bad = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
     const good = await t.service.upload(streamOf(Buffer.from('%PDF-1.4 a completely different body')), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(bad.id, 'k');
-    t.service.delete(good.id, 'k');
+    t.service.delete(bad.id, { apiKeyId: 'k' });
+    t.service.delete(good.id, { apiKeyId: 'k' });
     t.clock.now += 1;
 
     const realDetach = t.storage.detachForDelete.bind(t.storage);
@@ -299,8 +299,8 @@ test('purge: storage.discardDetached() failing for one blob never aborts cleanup
   try {
     const bad = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
     const good = await t.service.upload(streamOf(Buffer.from('%PDF-1.4 a completely different body')), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(bad.id, 'k');
-    t.service.delete(good.id, 'k');
+    t.service.delete(bad.id, { apiKeyId: 'k' });
+    t.service.delete(good.id, { apiKeyId: 'k' });
     t.clock.now += 1;
 
     /** @type {Map<string, string>} */
@@ -327,7 +327,7 @@ test('retrying maintenance after a previous partial purge is idempotent — no e
   const t = await testMediaService({ DELETE_GRACE_DAYS: '0' });
   try {
     const f = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(f.id, 'k');
+    t.service.delete(f.id, { apiKeyId: 'k' });
     t.clock.now += 1;
     t.storage.detachForDelete = async () => { throw new Error('disk unavailable'); };
     const first = await t.service.purge();
@@ -350,7 +350,7 @@ test('purge of an unrelated orphan never disturbs a live file\'s original object
 
     // An unrelated file, soft-deleted and past grace, becomes a genuine orphan.
     const other = await t.service.upload(streamOf(PDF), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(other.id, 'k');
+    t.service.delete(other.id, { apiKeyId: 'k' });
     t.clock.now += 1;
 
     const purged = await t.service.purge();
@@ -373,7 +373,7 @@ test('variant cascade fencing: a stale purge cannot delete a fresh generation\'s
     const oldVariant = await t.service.resolve(old, 'thumb');
     assert.ok((await t.storage.stat(oldVariant.key))?.size);
 
-    t.service.delete(old.id, 'k');
+    t.service.delete(old.id, { apiKeyId: 'k' });
     t.clock.now += 1;
     t.files.purgeExpiredFiles(t.clock.now);
     t.files.markOrphanBlobs();

@@ -53,7 +53,7 @@ Two uploads of identical bytes are two files with one blob (`sha256` equal). Del
 curl -s "$MEDIA/v1/files?deleted=true" -H "Authorization: Bearer $KEY"
 ```
 
-Soft-deleted files that have not been purged yet, newest first, with `deletedAt` set and `urls` null; `POST /v1/files/:id/restore` brings one back. The search filters work here too (`?deleted=true&q=hero`). Admin keys see every key's trash (`owner` narrows). Deleted files are not served and do not count toward the quota.
+Soft-deleted files that have not been purged yet, newest first, with `deletedAt` set and `urls` null; `POST /v1/files/:id/restore` brings one back. The search filters work here too (`?deleted=true&q=hero`). Admin keys see every key's trash (`owner` and `endUser` narrow). Deleted files are not served and do not count toward the quota.
 
 ## Delete for good, now
 

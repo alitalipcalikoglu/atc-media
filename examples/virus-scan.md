@@ -49,7 +49,7 @@ curl "$MEDIA/v1/quarantine" -H "Authorization: Bearer $ADMIN_KEY"
 ```
 
 ```json
-{ "items": [ { "id": "qua_mgx1k2ab0123456789abcdef", "owner": "shop-backend", "name": "eicar.csv", "mime": "text/csv",
+{ "items": [ { "id": "qua_mgx1k2ab0123456789abcdef", "owner": "shop-backend", "endUser": null, "name": "eicar.csv", "mime": "text/csv",
   "size": 68, "sha256": "275a02…", "signature": "Eicar-Test-Signature", "createdAt": "2026-10-16T09:12:00.000Z" } ] }
 ```
 

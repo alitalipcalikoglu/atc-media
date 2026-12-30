@@ -8,11 +8,15 @@ info:
 
     Three distinct auth models coexist on this service:
     - `/v1/*` (except the ticketed upload below): `Authorization: Bearer <API key>` from
-      `MEDIA_API_KEYS`. No role model — any valid key may call any `/v1/*` route; there is no
-      per-route role gate anywhere in this service.
+      `MEDIA_API_KEYS`, with a role per key (`read`, `write`, `readwrite`, `admin`). A key with the
+      `enduser` flag acts for end users: every `/v1/*` request with it must carry `X-User-Id` exactly
+      once (`400 END_USER_REQUIRED`, `400 END_USER_INVALID`), and the owner of files, tickets, quota
+      and rate limit is that user. Any other key is refused when it sends the header
+      (`403 END_USER_NOT_ALLOWED`). Another owner's file or ticket answers like a missing one.
     - `PUT /v1/uploads/{token}` and the chunked-session routes under `/v1/uploads/{token}/…`: no
       `Authorization` header at all. The single-use upload ticket in the `{token}` path segment
-      (minted by `POST /v1/uploads`) is the only credential.
+      (minted by `POST /v1/uploads`) is the only credential. When a configured API key comes along
+      (through a gateway), its `X-User-Id` rule applies and the ticket must be its owner's.
     - `GET /files/{id}/{variant}`: no `Authorization` header. A `public`-visibility file is
       served to anyone; a `private`-visibility file additionally requires a valid `exp`/`sig`
       query-string signature (HMAC-SHA256, minted by `POST /v1/files/{id}/urls` or implicitly by
@@ -137,7 +141,7 @@ paths:
   /v1/usage:
     get:
       operationId: atc-media.usage.get
-      summary: Storage used by the calling key, and its limits
+      summary: Storage used by the calling key or end user, and its limits
       tags: [Files]
       x-stack-visibility: authenticated
       responses:
@@ -147,11 +151,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [keyId, usedBytes, quotaBytes, maxUploadBytes]
+                required: [keyId, endUser, usedBytes, retainedBytes, quotaBytes, maxUploadBytes]
                 properties:
                   keyId: { type: string }
-                  usedBytes: { type: integer, description: Bytes of the key's live files (each file counts its full size, also when the bytes are shared). }
-                  quotaBytes: { type: [integer, "null"], description: "`KEY_QUOTA_BYTES` or `DEFAULT_QUOTA_BYTES`; null = unlimited." }
+                  endUser: { type: [string, "null"], description: The user the key acted for. }
+                  retainedBytes: { type: integer, description: Bytes in the trash and the quarantine. For an end user the part above one quota counts against new uploads. }
+                  usedBytes: { type: integer, description: Bytes of the owner's live files (each file counts its full size, also when the bytes are shared). }
+                  quotaBytes: { type: [integer, "null"], description: "`KEY_QUOTA_BYTES` or `DEFAULT_QUOTA_BYTES`, per user for a key that acts for end users; null = unlimited." }
                   maxUploadBytes: { type: integer }
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -235,14 +241,15 @@ paths:
     get:
       operationId: atc-media.files.list
       tags: [Files]
-      summary: List files owned by the calling API key
+      summary: List files owned by the caller
       description: |
-        Admin keys (`ADMIN_KEYS`) list every key's files, optionally narrowed with `owner`; other
-        keys always see only their own and `owner` is ignored.
+        Admin keys (`ADMIN_KEYS`) list every key's files, optionally narrowed with `owner`,
+        `endUser` or `unassigned`; other keys always see only their own (a key that acts for end users:
+        that user's) and these three are ignored.
 
         Keyset pagination, newest first. `nextCursor` is an opaque, base64url-encoded
         `<createdAt>:<id>` token; pass it back as `cursor` to fetch the next page. `null` means no
-        further pages. The filters (`q`, `mime`, `sha256`, `tag`, `deleted`, `owner`) combine and
+        further pages. The filters (`q`, `mime`, `sha256`, `tag`, `deleted`, `owner`, `endUser`, `unassigned`) combine and
         are kept across pages when the same ones are sent with the cursor.
       security:
         - ApiKeyAuth: []
@@ -282,7 +289,17 @@ paths:
           in: query
           required: false
           description: Admin keys only — list this key id's files.
-          schema: { type: string, pattern: '^[A-Za-z0-9_.-]{1,64}$' }
+          schema: { $ref: '#/components/schemas/KeyId' }
+        - name: endUser
+          in: query
+          required: false
+          description: Admin keys only — list this end user's files.
+          schema: { $ref: '#/components/schemas/EndUserId' }
+        - name: unassigned
+          in: query
+          required: false
+          description: "Admin keys only — `true` lists files without an end user. Not together with `endUser`."
+          schema: { type: string, enum: ['true', 'false'] }
         - name: deleted
           in: query
           required: false
@@ -290,14 +307,15 @@ paths:
           schema: { type: string, enum: ['true', 'false'] }
       responses:
         '200':
-          description: A page of files owned by the calling key.
+          description: A page of files owned by the caller.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/FileList' }
         '400':
           description: |
-            `VALIDATION_FAILED` (malformed `limit`/`cursor`) or `INVALID_CURSOR` (`cursor`
-            passed schema validation but is not a `nextCursor` this list issued).
+            `VALIDATION_FAILED` (malformed `limit`/`cursor`), `INVALID_ARGUMENT` (`endUser` together with
+            `unassigned=true`) or `INVALID_CURSOR` (`cursor` passed schema validation but is not a
+            `nextCursor` this list issued).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -329,7 +347,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: "`NOT_FOUND` — file does not exist, is soft-deleted, or is owned by a different API key."
+          description: "`NOT_FOUND` — file does not exist, is soft-deleted, or belongs to another owner."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -369,7 +387,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: "`NOT_FOUND` — file does not exist, is soft-deleted, or is owned by a different API key."
+          description: "`NOT_FOUND` — file does not exist, is soft-deleted, or belongs to another owner."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -413,7 +431,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
-          description: "`NOT_FOUND` — file does not exist, is already soft-deleted (plain delete), or is owned by a different API key."
+          description: "`NOT_FOUND` — file does not exist, is already soft-deleted (plain delete), or belongs to another owner."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -444,12 +462,76 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: "`NOT_FOUND` — file does not exist or is owned by a different API key (restorable regardless of current soft-delete state, as long as both are true)."
+          description: "`NOT_FOUND` — file does not exist or belongs to another owner (restorable regardless of current soft-delete state, as long as both are true)."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '507':
           description: "`QUOTA_EXCEEDED` — the file no longer fits its owner's storage quota; it stays in the trash."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/files/{id}/owner:
+    put:
+      operationId: atc-media.files.assign
+      tags: [Files]
+      summary: Give a file to another owner (admin key)
+      description: |
+        Works on live files and on files in the trash. `endUser` is required: a user id for a key that acts
+        for end users, or null for the key itself. `owner` defaults to the file's current key. This is how
+        files stored before their key acted for end users get their user. Emits `file.updated`; the same
+        owner again changes nothing. Audited as `atc-media.file.assign`.
+      security:
+        - ApiKeyAuth: []
+      x-stack-visibility: authenticated
+      parameters:
+        - $ref: '#/components/parameters/FileId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [endUser]
+              properties:
+                owner: { $ref: '#/components/schemas/KeyId' }
+                endUser: { oneOf: [{ $ref: '#/components/schemas/EndUserId' }, { type: 'null' }] }
+      responses:
+        '200':
+          description: The file and its owner before the call.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [file, previous]
+                properties:
+                  file: { $ref: '#/components/schemas/FileView' }
+                  previous:
+                    type: object
+                    required: [owner, endUser]
+                    properties:
+                      owner: { type: string }
+                      endUser: { type: [string, 'null'] }
+        '400':
+          description: "`VALIDATION_FAILED`, or `INVALID_ARGUMENT` — `owner` is not a configured key, or `endUser` is set for a key that does not act for end users."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: "`NOT_FOUND` — no such file."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '507':
+          description: "`QUOTA_EXCEEDED` — a live file does not fit the new owner's quota; nothing changed."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -495,7 +577,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: "`NOT_FOUND` — file does not exist, is soft-deleted, or is owned by a different API key."
+          description: "`NOT_FOUND` — file does not exist, is soft-deleted, or belongs to another owner."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -718,8 +800,8 @@ paths:
       tags: [Uploads]
       summary: Upload against a single-use ticket
       description: |
-        Ticket-only auth: **no `Authorization` header is sent or checked on this route at all** —
-        the `{token}` path segment is the sole credential, matched against the hash of a live,
+        Ticket-only auth: **no `Authorization` header is needed** — the `{token}` path
+        segment is the credential, matched against the hash of a live,
         unused, unexpired ticket from `POST /v1/uploads`. Designed to be called directly from a
         browser (see the `Cors` allow-list for this route's CORS behaviour).
 
@@ -1153,7 +1235,8 @@ paths:
       tags: [Operations]
       summary: Prometheus text-format metrics
       description: |
-        Authenticated like any other `/v1/*`-style route (same `Authorization: Bearer <API key>`),
+        Authenticated like any other `/v1/*`-style route (same `Authorization: Bearer <API key>`);
+        a key that acts for end users is refused (`403 FORBIDDEN`), since these are totals over every owner,
         but registered outside `/v1` and, uniformly across this platform, exempt from this
         service's own rate limiter (a Prometheus scraper hits it on a fixed schedule; rate
         limiting it would be actively harmful).
@@ -1173,6 +1256,8 @@ paths:
                   media_files 42
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
 components:
   securitySchemes:
@@ -1180,8 +1265,8 @@ components:
       type: http
       scheme: bearer
       description: |
-        `Authorization: Bearer <secret>`. Keys come from `MEDIA_API_KEYS` (`id:secret` pairs; this
-        service has no role model — any valid key may call any `/v1/*` route). Every configured
+        `Authorization: Bearer <secret>`. Keys come from `MEDIA_API_KEYS` (`id:secret[:role[:enduser]]`;
+        `enduser` marks a key that acts for the user in `X-User-Id`, see the introduction). Every configured
         key is compared in constant time (SHA-256 + `timingSafeEqual`, no early exit), so timing
         cannot reveal whether, or which, key matched.
 
@@ -1265,18 +1350,18 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     InvalidTicket:
-      description: "`INVALID_TICKET` — the ticket is unknown, already used, aborted or expired. This route never checks `Authorization`."
+      description: "`INVALID_TICKET` — the ticket is unknown, already used, aborted or expired, or belongs to another owner than the API key sent along."
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Forbidden:
-      description: "`FORBIDDEN` — this API key is not in `ADMIN_KEYS`."
+      description: "`FORBIDDEN` — this API key does not have the role the route needs; `END_USER_NOT_ALLOWED` — it sent `X-User-Id` without acting for end users."
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     RateLimited:
       description: |
-        `RATE_LIMITED` — this API key exceeded `RATE_LIMIT_MAX` requests/minute
+        `RATE_LIMITED` — this API key (or this end user, for a key that acts for them) exceeded `RATE_LIMIT_MAX` requests/minute
         (service default 600) against `/v1/*`. Not applicable to `PUT /v1/uploads/{token}`,
         `GET /files/{id}/{variant}` or `GET /metrics`, none of which sit behind this limiter.
       headers:
@@ -1312,11 +1397,12 @@ components:
               type: string
               description: >-
                 Stable machine-readable code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `EMPTY`,
-                `STREAM_ERROR`, `NOT_AN_IMAGE`, `NOT_CHUNKED`, `CHUNK_SIZE_MISMATCH`, `CHUNK_CHECKSUM_MISMATCH` (400);
-                `UNAUTHORIZED`, `INVALID_TICKET` (401); `FORBIDDEN` (403);
+                `STREAM_ERROR`, `NOT_AN_IMAGE`, `NOT_CHUNKED`, `CHUNK_SIZE_MISMATCH`, `CHUNK_CHECKSUM_MISMATCH`,
+                `END_USER_REQUIRED`, `END_USER_INVALID` (400);
+                `UNAUTHORIZED`, `INVALID_TICKET` (401); `FORBIDDEN`, `END_USER_NOT_ALLOWED` (403);
                 `NOT_FOUND`, `UNKNOWN_VARIANT` (404); `UPLOAD_INCOMPLETE` (409); `TOO_LARGE`, `SCAN_SIZE_LIMIT` (413); `UNSUPPORTED_TYPE` (415);
                 `INVALID_IMAGE`, `INFECTED` (422); `RATE_LIMITED` (429); `VARIANT_BUSY`, `SCAN_UNAVAILABLE` (503);
-                `QUOTA_EXCEEDED` (the key's storage quota, `details.limitBytes`) and `STORAGE_FULL` (the disk) are
+                `QUOTA_EXCEEDED` (the owner's storage quota, `details.limitBytes`) and `STORAGE_FULL` (the disk) are
                 507, Insufficient Storage: in this service a quota is storage, not a rate.
             message: { type: string }
             details:
@@ -1329,6 +1415,16 @@ components:
       type: string
       pattern: '^fil_[0-9a-z]{6,12}[0-9a-f]{16}$'
       description: The platform's one id format, `fil_<base36 time><16 hex>`.
+
+    KeyId:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,64}$'
+      description: Id of an API key in `MEDIA_API_KEYS`.
+
+    EndUserId:
+      type: string
+      pattern: '^[A-Za-z0-9._:@|-]{1,128}$'
+      description: Id of an end user, as the gateway sends it in `X-User-Id`.
 
     Visibility:
       type: string
@@ -1383,7 +1479,7 @@ components:
 
     FileView:
       type: object
-      required: [id, name, mime, size, width, height, sha256, visibility, owner, tags, createdAt, deletedAt, urls]
+      required: [id, name, mime, size, width, height, sha256, visibility, owner, endUser, tags, createdAt, deletedAt, urls]
       properties:
         id: { $ref: '#/components/schemas/FileId' }
         name: { type: string, description: Sanitised display name; extension always matches the sniffed type. }
@@ -1398,6 +1494,7 @@ components:
         sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: "Content hash of the `original`'s bytes (after metadata-stripping normalisation, when applied). Drives content-addressed dedup." }
         visibility: { $ref: '#/components/schemas/Visibility' }
         owner: { type: string, description: Id of the API key that owns the file. }
+        endUser: { type: [string, 'null'], description: The user the key acted for; null for the key's own files. }
         tags: { $ref: '#/components/schemas/Tags' }
         createdAt: { type: string, format: date-time }
         deletedAt: { type: [string, 'null'], format: date-time, description: Set for a file in the trash (`GET /v1/files?deleted=true`); null for a live file. }
@@ -1405,10 +1502,11 @@ components:
 
     QuarantineItem:
       type: object
-      required: [id, owner, name, mime, size, sha256, signature, createdAt]
+      required: [id, owner, endUser, name, mime, size, sha256, signature, createdAt]
       properties:
         id: { type: string, pattern: '^qua_[0-9a-z]{6,12}[0-9a-f]{16}$' }
         owner: { type: string, description: Key id that uploaded it. }
+        endUser: { type: [string, 'null'], description: The user the key acted for. }
         name: { type: string }
         mime: { type: [string, 'null'] }
         size: { type: integer, minimum: 0 }

@@ -133,13 +133,13 @@ test('variants are generated once and cached; delete, restore and purge remove b
     const pdf = await t.service.upload(streamOf('%PDF-1.4 x'), { apiKeyId: 'k' });
     await rejectsWith(t.service.resolve(pdf, 'thumb'), 'NOT_AN_IMAGE');
 
-    assert.equal(t.service.list('k', { limit: 10 }).length, 2);
-    assert.equal(t.service.update(f.id, 'k', { visibility: 'private', name: 'renamed.txt' }).name, 'renamed.jpg');
-    assert.throws(() => t.service.get(f.id, 'other'), (e) => e instanceof MediaError && e.code === 'NOT_FOUND');
-    t.service.delete(f.id, 'k');
+    assert.equal(t.service.list({ apiKeyId: 'k' }, { limit: 10 }).length, 2);
+    assert.equal(t.service.update(f.id, { apiKeyId: 'k' }, { visibility: 'private', name: 'renamed.txt' }).name, 'renamed.jpg');
+    assert.throws(() => t.service.get(f.id, { apiKeyId: 'other' }), (e) => e instanceof MediaError && e.code === 'NOT_FOUND');
+    t.service.delete(f.id, { apiKeyId: 'k' });
     assert.throws(() => t.service.get(f.id), (e) => e instanceof MediaError && e.code === 'NOT_FOUND');
-    assert.equal(t.service.restore(f.id, 'k').id, f.id);
-    t.service.delete(f.id, 'k');
+    assert.equal(t.service.restore(f.id, { apiKeyId: 'k' }).id, f.id);
+    t.service.delete(f.id, { apiKeyId: 'k' });
     assert.deepEqual(await t.service.purge(), { files: 0, blobs: 0, tickets: 0, uploads: 0, trashReconciled: 0, trashSkipped: 0, trashErrors: 0, quarantine: 0 }, 'inside grace period');
     assert.equal(await t.storage.exists({ kind: 'object', sha256: f.sha256 }), true);
     t.clock.now += 86_400_001;
@@ -229,17 +229,17 @@ test('storage quota: a key may own at most its quota; the upload that would cros
   try {
     const csv = (/** @type {number} */ n) => Buffer.from(`a,b\n${'x'.repeat(n)}\n`);
     const one = await t.service.upload(streamOf(csv(2_000)), { apiKeyId: 'test', name: 'one.csv' });
-    assert.deepEqual([t.service.usage('test').usedBytes, t.service.usage('test').quotaBytes], [one.size, 4096]);
+    assert.deepEqual([t.service.usage({ apiKeyId: 'test' }).usedBytes, t.service.usage({ apiKeyId: 'test' }).quotaBytes], [one.size, 4096]);
     await rejectsWith(t.service.upload(streamOf(csv(3_000)), { apiKeyId: 'test', name: 'two.csv' }), 'QUOTA_EXCEEDED');
     await t.service.upload(streamOf(csv(1_000)), { apiKeyId: 'test', name: 'two.csv' });
     await rejectsWith(t.service.upload(streamOf(csv(1_100)), { apiKeyId: 'test', name: 'three.csv' }), 'QUOTA_EXCEEDED');
-    assert.equal(t.service.usage('other').quotaBytes, null, 'a key without a quota is unlimited');
+    assert.equal(t.service.usage({ apiKeyId: 'other' }).quotaBytes, null, 'a key without a quota is unlimited');
     await t.service.upload(streamOf(csv(3_000)), { apiKeyId: 'other', name: 'other.csv' });
-    t.service.delete(one.id, 'test');
+    t.service.delete(one.id, { apiKeyId: 'test' });
     await t.service.upload(streamOf(csv(1_100)), { apiKeyId: 'test', name: 'three.csv' });
     assert.equal(t.service.createTicket({ apiKeyId: 'test' }).maxBytes > 0, true, 'room left: a ticket is issued');
-    await t.service.upload(streamOf(csv(4096 - t.service.usage('test').usedBytes - 5)), { apiKeyId: 'test', name: 'fill.csv' }); // exactly up to the quota (csv(n) is n + 5 bytes)
-    assert.equal(t.service.usage('test').usedBytes, 4096);
+    await t.service.upload(streamOf(csv(4096 - t.service.usage({ apiKeyId: 'test' }).usedBytes - 5)), { apiKeyId: 'test', name: 'fill.csv' }); // exactly up to the quota (csv(n) is n + 5 bytes)
+    assert.equal(t.service.usage({ apiKeyId: 'test' }).usedBytes, 4096);
     assert.throws(() => t.service.createTicket({ apiKeyId: 'test' }), (e) => e instanceof MediaError && e.code === 'QUOTA_EXCEEDED', 'quota used up: no ticket, so the browser does not upload into a 507');
   } finally {
     t.cleanup();

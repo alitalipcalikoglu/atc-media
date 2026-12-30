@@ -91,10 +91,10 @@ test('restore: a file that no longer fits its owner\'s quota stays in the trash,
       const res = await restore(first, headers);
       assert.deepEqual([res.statusCode, res.json().error?.code], [507, 'QUOTA_EXCEEDED']);
     }
-    assert.equal(w.files.usedBytes('test'), 1200);
+    assert.equal(w.files.usedBytes({ apiKeyId: 'test' }), 1200);
     assert.equal((await restore(second)).statusCode, 200, 'a file that is not in the trash takes no room');
     await api.inject({ method: 'DELETE', url: `/v1/files/${second}`, headers: auth });
     assert.equal((await restore(first)).statusCode, 200);
-    assert.equal(w.files.usedBytes('test'), 1200);
+    assert.equal(w.files.usedBytes({ apiKeyId: 'test' }), 1200);
   } finally { await api.close(); w.cleanup(); }
 });

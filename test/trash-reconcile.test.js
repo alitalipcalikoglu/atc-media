@@ -88,7 +88,7 @@ test('INVARIANT: a canonical object re-created (same sha256) after a crashed det
   try {
     const content = '%PDF-1.4 canonical-recreation-invariant';
     const old = await t.service.upload(streamOf(content), { apiKeyId: 'k', visibility: 'public' });
-    t.service.delete(old.id, 'k');
+    t.service.delete(old.id, { apiKeyId: 'k' });
     t.clock.now += 1;
     t.files.purgeExpiredFiles(t.clock.now);
     t.files.markOrphanBlobs();

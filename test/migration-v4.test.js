@@ -17,15 +17,15 @@ test('migration 4: the search column, tags, chunk and outbox tables and their in
   v3.close();
 
   const fresh = new Database(':memory:');
-  assert.equal(fresh.schemaVersion, 5);
+  assert.equal(fresh.schemaVersion, 6);
   const columns = (/** @type {string} */ table) => /** @type {{ name: string }[]} */ (fresh.prepare(`PRAGMA table_info(${table})`).all()).map((c) => c.name);
   assert.ok(columns('files').includes('name_norm'));
-  assert.deepEqual(columns('upload_tickets').slice(-3), ['total_bytes', 'chunk_size', 'tags']);
+  assert.deepEqual(columns('upload_tickets').slice(-4), ['total_bytes', 'chunk_size', 'tags', 'end_user_id']);
   assert.deepEqual(columns('upload_chunks'), ['token_hash', 'idx', 'size', 'sha256', 'created_at']);
   assert.deepEqual(columns('file_tags'), ['file_id', 'tag']);
   assert.deepEqual(columns('outbox'), ['seq', 'type', 'data', 'created_at', 'next_at', 'attempts', 'sent_at', 'last_error', 'dead_at']);
   const indexes = /** @type {{ name: string }[]} */ (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()).map((i) => i.name);
-  for (const name of ['files_name_norm', 'blobs_mime', 'file_tags_tag', 'outbox_due', 'outbox_dead', 'outbox_sent', 'upload_tickets_key']) assert.ok(indexes.includes(name), name);
+  for (const name of ['files_name_norm', 'files_mime', 'file_tags_tag', 'outbox_due', 'outbox_dead', 'outbox_sent', 'upload_tickets_owner']) assert.ok(indexes.includes(name), name);
   fresh.close();
 });
 
@@ -39,7 +39,7 @@ test('migration 4 on a populated v3 database: name_norm is the lower-cased name 
     v3.prepare("INSERT INTO files (id, api_key_id, blob_sha256, name, visibility, created_at) VALUES ('fil_000001aaaaaaaaaaaaaaaa', 'k', ?, 'Hero Banner.png', 'public', 1)").run('a'.repeat(64));
     v3.close();
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 5);
+    assert.equal(db.schemaVersion, 6);
     assert.equal(/** @type {any} */ (db.prepare("SELECT name_norm FROM files WHERE id = 'fil_000001aaaaaaaaaaaaaaaa'").get()).name_norm, 'hero banner.png');
     const files = new FileStore(db);
     assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'BANNER' }).map((f) => [f.id, JSON.parse(f.tags_json)]), [['fil_000001aaaaaaaaaaaaaaaa', []]]);
@@ -63,6 +63,39 @@ test('migration 5: events that had used up their attempts before it are marked d
     v4.close();
     const db = new Database(`${dir}/media.db`);
     assert.deepEqual(db.prepare('SELECT dead_at FROM outbox ORDER BY seq').all().map((r) => r.dead_at), [500, null, null]);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migration 6: rows from before it keep their key and have no end user; every file gets the type of its bytes', () => {
+  class V5Database extends Database {
+    static MIGRATIONS = Database.MIGRATIONS.slice(0, 5);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'media-mig-'));
+  try {
+    const v5 = new V5Database(`${dir}/media.db`);
+    const id = 'fil_000001aaaaaaaaaaaaaaaa';
+    v5.prepare("INSERT INTO blobs (sha256, size, mime, created_at) VALUES (?, 10, 'image/png', 1)").run('a'.repeat(64));
+    v5.prepare("INSERT INTO files (id, api_key_id, blob_sha256, name, name_norm, visibility, created_at) VALUES (?, 'gw', ?, 'a.png', 'a.png', 'private', 1)").run(id, 'a'.repeat(64));
+    v5.prepare("INSERT INTO upload_tickets (token_hash, api_key_id, visibility, max_bytes, expires_at, created_at) VALUES ('h', 'gw', 'private', 1, 9, 1)").run();
+    v5.prepare("INSERT INTO quarantine (id, api_key_id, name, size, sha256, signature, created_at) VALUES ('q', 'gw', 'a', 1, 'x', 's', 1)").run();
+    v5.close();
+    const db = new Database(`${dir}/media.db`);
+    const files = new FileStore(db);
+    const f = files.byId(id);
+    assert.deepEqual([f?.api_key_id, f?.end_user_id, f?.mime], ['gw', null, 'image/png']);
+    for (const table of ['upload_tickets', 'quarantine']) assert.equal(/** @type {any} */ (db.prepare(`SELECT end_user_id FROM ${table}`).get()).end_user_id, null);
+    assert.deepEqual(files.list({ apiKeyId: 'gw', endUserId: null, limit: 5 }).map((x) => x.id), [id]);
+    assert.deepEqual(files.list({ apiKeyId: 'gw', endUserId: 'usr_a', limit: 5 }), []);
+    // The lists every request runs are read from an index, newest first, without sorting.
+    const plan = (/** @type {string} */ where) => db.prepare(`EXPLAIN QUERY PLAN ${FileStore.SELECT} WHERE f.deleted_at IS NULL AND ${where} ORDER BY f.created_at DESC, f.id DESC LIMIT 5`).all('gw').map((r) => r.detail).join('\n');
+    for (const [where, index] of [["f.api_key_id = ? AND f.end_user_id = 'u'", 'files_owner_user'], ['f.api_key_id = ? AND f.end_user_id IS NULL', 'files_owner_user'], ['f.api_key_id = ?', 'files_owner'], ['f.end_user_id = ?', 'files_end_user']]) {
+      const text = plan(where);
+      assert.match(text, new RegExp(`USING INDEX ${index} `), text);
+      assert.doesNotMatch(text, /TEMP B-TREE FOR (LAST|ORDER)/, text);
+    }
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

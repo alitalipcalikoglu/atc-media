@@ -15,7 +15,7 @@ Subscribers register with atc-webhook-out for the event types they want (`POST /
 | Type | When |
 |---|---|
 | `file.created` | A file was stored (direct `PUT`, ticket, or a completed chunked session) |
-| `file.updated` | Visibility, name or tags changed |
+| `file.updated` | Visibility, name, tags or the owner changed |
 | `file.deleted` | Soft delete: the file is in the trash |
 | `file.restored` | Brought back from the trash |
 | `file.purged` | The row is gone for good: `DELETE …?permanent=true`, or the grace-period purge of the hourly maintenance |
@@ -23,11 +23,11 @@ Subscribers register with atc-webhook-out for the event types they want (`POST /
 ```json
 { "type": "file.deleted",
   "data": { "id": "fil_…", "name": "hero.jpg", "mime": "image/jpeg", "size": 48213, "width": 1600, "height": 900,
-            "sha256": "9f86d08…", "visibility": "private", "owner": "shop-backend", "tags": ["hero"],
+            "sha256": "9f86d08…", "visibility": "private", "owner": "shop-backend", "endUser": null, "tags": ["hero"],
             "createdAt": "2026-09-16T04:08:28.000Z", "deletedAt": "2026-09-17T09:00:00.000Z" } }
 ```
 
-`data` is the file view without `urls`: a signed URL in an event would outlive its purpose, so a subscriber that needs the bytes asks `POST /v1/files/:id/urls` with its own key.
+`owner` is the key id, `endUser` the user it acted for (null for a key's own files). `data` is the file view without `urls`: a signed URL in an event would outlive its purpose, so a subscriber that needs the bytes asks `POST /v1/files/:id/urls` with its own key.
 
 ## Guarantees
 
