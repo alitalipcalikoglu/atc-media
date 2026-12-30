@@ -122,7 +122,7 @@ internal service). Redacts `authorization`.
 
 Accepts an inbound `X-Request-Id` unconditionally, logs it via Fastify's default request logging.
 Also parses an inbound `traceparent` via `@atc-web/atc-service-core`'s `registerRequestContext`,
-trust-gated on `TRUST_PROXY` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
+trust-gated on `TRUST_PROXY_HOPS` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
 continued with a fresh span-id; untrusted or malformed, a fresh trace is started. Both
 `traceId`/`spanId` are logged on every request line. See
 [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md).

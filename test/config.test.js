@@ -67,3 +67,10 @@ test('contract: keys carry the platform role, ADMIN_KEYS still grants admin, PUB
   assert.equal(testConfig({ PUBLIC_BASE_URL: 'http://media.local', ALLOW_INSECURE_URLS: 'true' }).publicBaseUrl, 'http://media.local');
   assert.throws(() => testConfig({ PORT: '0' }), /ALLOW_EPHEMERAL_PORT/);
 });
+
+test('Config: TRUST_PROXY_HOPS counts the proxies in front, a leftover TRUST_PROXY stops the start', () => {
+  const load = (/** @type {Record<string, string>} */ o) => testConfig(o);
+  assert.equal(load({}).trustProxyHops, 0);
+  assert.equal(load({ TRUST_PROXY_HOPS: '2' }).trustProxyHops, 2);
+  for (const [name, value] of [['TRUST_PROXY', 'true'], ['TRUST_PROXY', 'false'], ['TRUST_PROXY_HOPS', '11'], ['TRUST_PROXY_HOPS', 'true']]) assert.throws(() => load({ [name]: value }), ConfigError);
+});
