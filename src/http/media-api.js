@@ -114,14 +114,14 @@ export class MediaApi {
     const { config } = this;
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...requestOptions({ trustProxyHops: config.trustProxyHops, logger: this.logger, logLevel: config.logLevel }),
+      ...requestOptions({ trustedProxies: config.trustedProxies, logger: this.logger, logLevel: config.logLevel }),
       bodyLimit: MediaApi.JSON_LIMIT,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
       routerOptions: { constraints: { permanent: /** @type {any} */ (permanentConstraint) } },
     });
     // JSON is the only body read into memory; the default text parser would do that to any text/plain body.
     app.removeContentTypeParser('text/plain');
-    registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
+    registerRequestContext(app, { trustedProxies: config.trustedProxies });
     app.decorateRequest('apiKeyId', '');
     app.decorateRequest('apiKeyRole', /** @type {any} */ (''));
     app.decorateRequest('endUserId', null);

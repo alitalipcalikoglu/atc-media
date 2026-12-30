@@ -117,6 +117,10 @@ on a rising `dropped` or a non-zero `refused_status`.
 
 ## Logging
 
+Request lines name the route (`req.url` is its pattern, with generated ids filled in), never the URL: no query string,
+address, search term or token. Error texts lose credentials, path and query of URLs, e-mail addresses and quoted JSON
+input (service-core `LogFields`).
+
 Fastify's default request logging (`requestIdHeader: 'x-request-id'`, accepted unconditionally —
 internal service). Redacts `authorization`.
 
@@ -124,7 +128,7 @@ internal service). Redacts `authorization`.
 
 Accepts an inbound `X-Request-Id` unconditionally, logs it via Fastify's default request logging.
 Also parses an inbound `traceparent` via `@atc-web/atc-service-core`'s `registerRequestContext`,
-trust-gated on `TRUST_PROXY_HOPS` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
+trust-gated on `TRUSTED_PROXIES` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
 continued with a fresh span-id; untrusted or malformed, a fresh trace is started. Both
 `traceId`/`spanId` are logged on every request line. See
 [OBSERVABILITY.md](../../atc-stack/docs/OBSERVABILITY.md).

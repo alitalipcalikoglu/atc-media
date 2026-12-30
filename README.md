@@ -122,7 +122,7 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 All settings come from environment variables and are validated at startup. See [.env.example](.env.example).
 
-`TRUST_PROXY_HOPS` (default `0`) is the number of reverse proxies in front of this service that append to `X-Forwarded-For`; the client address is the entry the outermost of them added, and the socket's own address when the header has fewer entries. Behind atc-gateway that is `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup.
+`TRUSTED_PROXIES` (default empty) lists the reverse proxies whose `X-Forwarded-*` headers count: addresses and CIDR ranges, IPv4 and IPv6, comma separated, no host names. From a listed peer the client is the first address in `X-Forwarded-For`, from the right, that is not listed; the forwarding headers of any other peer are ignored and its socket address counts, so the service may be reachable directly and through a proxy. Behind atc-gateway list the address the gateway connects from (`127.0.0.1,::1` on one host, the container's fixed address in a Compose network), nothing in front of it, and never a range clients connect from. An unusable entry, or a leftover `TRUST_PROXY` or `TRUST_PROXY_HOPS`, stops the start.
 
 Required: `MEDIA_API_KEYS`, `PUBLIC_BASE_URL`, `SIGNING_SECRET`. `PUBLIC_BASE_URL` is the origin clients use to reach this service; every URL the API returns starts with it.
 
@@ -256,7 +256,7 @@ kind of "instance", and does not relax the single-serving-instance rule above.
 ## Observability
 
 Accepts an inbound `X-Request-Id` unconditionally and logs it via Fastify's default request
-logging. Also parses an inbound `traceparent`, trusted only when `TRUST_PROXY_HOPS` is above 0 — the caller's
+logging. Also parses an inbound `traceparent`, trusted only from one of the `TRUSTED_PROXIES` — the caller's
 trace-id is continued with a fresh span-id for this hop, both logged as `traceId`/`spanId` via
 `@atc-web/atc-service-core`'s `registerRequestContext`. See
 [OBSERVABILITY.md](../atc-stack/docs/OBSERVABILITY.md).
