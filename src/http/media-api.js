@@ -76,6 +76,8 @@ export const permanentConstraint = {
  */
 export class MediaApi {
   static READY_CACHE_MS = 30_000;
+  /** Largest JSON body. Everything bigger is an upload, and uploads are streamed ({@link MediaApi.streamed}), never read into memory. */
+  static JSON_LIMIT = 65_536;
 
   /**
    * @param {object} deps
@@ -111,19 +113,19 @@ export class MediaApi {
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
       ...requestOptions({ trustProxyHops: config.trustProxyHops, logger: this.logger, logLevel: config.logLevel }),
-      // The largest limit any key may have; each upload is then checked against its own key's limit.
-      bodyLimit: Math.max(config.maxUploadBytes, ...Object.values(config.keyMaxUploadBytes)) + 1024,
+      bodyLimit: MediaApi.JSON_LIMIT,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
       routerOptions: { constraints: { permanent: /** @type {any} */ (permanentConstraint) } },
     });
-    // Uploads arrive as raw bodies of any type; hand the stream through untouched.
-    app.addContentTypeParser('*', (_request, payload, done) => done(null, payload));
+    // JSON is the only body read into memory; the default text parser would do that to any text/plain body.
+    app.removeContentTypeParser('text/plain');
     registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
     app.decorateRequest('apiKeyId', '');
     app.decorateRequest('apiKeyRole', /** @type {any} */ (''));
     app.setErrorHandler(createErrorHandler(MediaError, {
       extra: (err, _request, reply) => {
-        if (err.code === 'FST_ERR_CTP_BODY_TOO_LARGE') { reply.code(413).send({ error: { code: 'TOO_LARGE', message: `upload exceeds ${this.config.maxUploadBytes} bytes` } }); return true; }
+        if (err.code === 'FST_ERR_CTP_BODY_TOO_LARGE') { reply.code(413).send({ error: { code: 'TOO_LARGE', message: `the request body exceeds ${MediaApi.JSON_LIMIT} bytes` } }); return true; }
+        if (err.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE') { reply.code(415).send({ error: { code: 'UNSUPPORTED_TYPE', message: 'this route takes application/json' } }); return true; }
         return false;
       },
     }));
@@ -145,12 +147,24 @@ export class MediaApi {
       schemaVersion: this.db.schemaVersion,
     });
     this.#registerDelivery(app);
-    this.#registerTicketUpload(app);
+    await app.register(async (uploads) => this.#registerTicketUpload(MediaApi.streamed(uploads)));
     await app.register((api) => this.#registerV1(api), { prefix: '/v1' });
     await app.register((ops) => this.#registerMetrics(ops));
     return app;
   }
 
+
+  /**
+   * Make every route of this scope take a body of any declared type as an unread stream. The default
+   * JSON parser must go as well: it would collect a whole `application/json` upload first, on the
+   * ticket routes before the ticket has even been looked at.
+   * @param {FastifyInstance} scope An encapsulated instance of its own.
+   */
+  static streamed(scope) {
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser('*', (_request, payload, done) => done(null, payload));
+    return scope;
+  }
 
   /**
    * @param {FileRecord} f
@@ -283,13 +297,13 @@ export class MediaApi {
     const read = { preValidation: ApiKeyAuth.require('read') };
     const write = { preValidation: ApiKeyAuth.require('write') };
     const admin = { preValidation: ApiKeyAuth.require('admin') };
-    api.put('/files', { ...write, config: { audit: AuditClient.route('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility, tags: b?.file?.tags })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
+    await api.register(async (uploads) => MediaApi.streamed(uploads).put('/files', { ...write, config: { audit: AuditClient.route('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility, tags: b?.file?.tags })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
       const q = /** @type {{ visibility?: 'public'|'private', name?: string, tags?: string }} */ (request.query);
       const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { apiKeyId: request.apiKeyId, visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request), tags: Tags.fromCsv(q.tags) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });
-    });
+    }));
 
     api.get('/usage', read, async (request) => s.usage(request.apiKeyId));
 

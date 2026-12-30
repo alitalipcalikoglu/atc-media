@@ -20,6 +20,8 @@ An upload that would take the key over its quota is refused (nothing is kept) wi
 { "error": { "code": "QUOTA_EXCEEDED", "message": "this upload would exceed the storage quota of 5368709120 bytes", "details": { "quotaBytes": 5368709120, "usedBytes": 5368000000 } } }
 ```
 
+Bringing a file back from the trash (`POST /v1/files/:id/restore`) is checked the same way, against the quota of the key that owns it.
+
 `STORAGE_FULL` (also `507`) means the volume itself has less than `MIN_FREE_BYTES` free, or would have after this chunk or after assembling this session (which needs the file's size a second time until its chunks are removed). A plain upload ticket is checked when the browser uploads, not when it is issued; a chunked session when it is opened, on every chunk and on `complete`.
 
 ## Reading usage

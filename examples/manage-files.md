@@ -39,6 +39,8 @@ The bytes stay for `DELETE_GRACE_DAYS` (default 7). Undo within that window:
 curl -s -X POST $MEDIA/v1/files/fil_mgx1k2ab…/restore -H "Authorization: Bearer $KEY"  # 200 {"file":{…}}
 ```
 
+Files in the trash do not count toward the quota, so a file that no longer fits its owner's quota stays there: `507 QUOTA_EXCEEDED`. Free space first, then restore.
+
 After the grace period the hourly maintenance removes the row and, if no other file shares the same bytes, the object and its variants from disk. Set `DELETE_GRACE_DAYS=0` for removal at the next hourly run.
 
 ## Dedupe awareness

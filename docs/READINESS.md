@@ -135,6 +135,8 @@ accepts a signature made with `current` or `previous`, signing only ever uses `c
 unknown/tampered/expired signature still fails closed regardless of rotation state (see README
 "Rotating SIGNING_SECRET" for the operational runbook). Comparison is `timingSafeEqual`, tried
 against each configured secret in turn. Neither secret is ever logged or exposed via `/v1/info`.
+Upload bodies are streamed whatever their declared type (`MediaApi.streamed`), after the key or ticket
+check; every other route reads JSON only, at most 64 KiB, so no caller can fill the memory.
 Upload tickets: 32 random bytes, only their SHA-256 hash stored, single use, expire. MIME is
 sniffed from content (magic bytes), never trusted from the client's declared type; images are
 re-encoded (stripping EXIF and any other embedded metadata) rather than stored as received.
@@ -295,7 +297,7 @@ late — never touches a live file's object or its (possibly freshly-regenerated
 - A chunk damaged in transit is refused and never replaces the stored one; one damaged on disk is found
   while assembling, forgotten and named in `409 UPLOAD_INCOMPLETE`.
 - Concurrent uploads of one key: running uploads hold their bytes in memory (`QuotaReservations`) until
-  they are recorded, so together they cannot pass the quota. Relies on the one process per data directory.
+  they are recorded, so together they cannot pass the quota. Restoring from the trash takes the same check. Relies on the one process per data directory.
 - atc-webhook-out down for longer than 20 attempts (about two hours): events are dead, kept 7 days, and
   resent with `POST /v1/outbox/dead/requeue`.
 - Two instances sharing one `dataDir`: unsupported, see above — avoid.

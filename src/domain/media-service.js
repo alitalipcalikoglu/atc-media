@@ -155,13 +155,13 @@ export class MediaService {
   /**
    * Check a file of known size against the key's quota and hold its bytes until it is recorded. One
    * synchronous step, so of several concurrent uploads only those that fit together pass.
-   * @param {string} apiKeyId @param {number} size @returns {() => void} Releases the hold.
+   * @param {string} apiKeyId @param {number} size @param {string} [what] For the message. @returns {() => void} Releases the hold.
    */
-  #holdQuota(apiKeyId, size) {
+  #holdQuota(apiKeyId, size, what = 'this upload') {
     const quota = this.quotaFor(apiKeyId);
     if (quota === null) return () => {};
     const used = this.files.usedBytes(apiKeyId) + this.committing.held(apiKeyId);
-    if (used + size > quota) throw new MediaError('QUOTA_EXCEEDED', `this upload would exceed the storage quota of ${quota} bytes`, { quotaBytes: quota, usedBytes: used });
+    if (used + size > quota) throw new MediaError('QUOTA_EXCEEDED', `${what} would exceed the storage quota of ${quota} bytes`, { quotaBytes: quota, usedBytes: used });
     return this.committing.take(apiKeyId, size);
   }
 
@@ -583,7 +583,8 @@ export class MediaService {
   }
 
   /**
-   * Undo a soft delete within the grace period.
+   * Undo a soft delete within the grace period. The trash does not count against the quota, so the
+   * file must fit its owner's quota again (also when an admin key restores it).
    * @param {string} id
    * @param {string|undefined} apiKeyId  undefined = any owner (admin keys).
    * @returns {FileRecord}
@@ -591,7 +592,10 @@ export class MediaService {
   restore(id, apiKeyId) {
     const f = this.files.byId(id);
     if (!f || (apiKeyId !== undefined && f.api_key_id !== apiKeyId)) throw new MediaError('NOT_FOUND', 'file not found');
-    this.files.restore(id, f.api_key_id, this.now());
+    if (f.deleted_at !== null) {
+      const release = this.#holdQuota(f.api_key_id, f.size, 'restoring this file');
+      try { this.files.restore(id, f.api_key_id, this.now()); } finally { release(); }
+    }
     return this.get(id, apiKeyId);
   }
 

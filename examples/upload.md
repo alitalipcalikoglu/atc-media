@@ -4,7 +4,7 @@ Scenario: your backend stores a product photo it received from an admin.
 
 ## 1. PUT the bytes
 
-No multipart. The body is the file; `Content-Type` is a hint only.
+No multipart. The body is the file; `Content-Type` is a hint only: any value is accepted, `text/plain` and `application/json` included, and the body is streamed to disk either way.
 
 ```bash
 curl -s -X PUT "$MEDIA/v1/files?visibility=public" \
@@ -50,7 +50,7 @@ Store `file.id` in your database; build URLs from `urls` or later via `POST /v1/
 | Status | Code | Example |
 |---|---|---|
 | 415 | `UNSUPPORTED_TYPE` | HTML, executables, anything not in `ALLOWED_TYPES`; type comes from magic bytes, so a renamed `.exe` is caught |
-| 413 | `TOO_LARGE` | Body over `MAX_UPLOAD_BYTES` (default 25 MB). The connection is cut while streaming; nothing is kept |
+| 413 | `TOO_LARGE` | Body over `MAX_UPLOAD_BYTES` (default 25 MB). The connection is cut while streaming; nothing is kept. Routes that take JSON answer the same above 64 KiB |
 | 422 | `INVALID_IMAGE` | Truncated or corrupt image, or more pixels than `MAX_IMAGE_PIXELS` |
 | 400 | `EMPTY` | Zero-byte body |
 | 400 | `VALIDATION_FAILED` | Unknown query parameter, bad `visibility` |

@@ -37,7 +37,7 @@ npm run typecheck
 ## Model
 
 - **Callers are trusted backends** holding an API key from `MEDIA_API_KEYS`. Browsers reach the service only through upload tickets and download URLs.
-- **Upload is a raw body.** `PUT` the bytes with `Content-Type` and optional `X-File-Name` (URL-encoded). No multipart. Browsers can do `fetch(url, { method: 'PUT', body: file })`.
+- **Upload is a raw body.** `PUT` the bytes with `Content-Type` and optional `X-File-Name` (URL-encoded). No multipart. Browsers can do `fetch(url, { method: 'PUT', body: file })`. Upload bodies of every type are streamed to disk, never held in memory, and not read before the key or ticket is checked; other routes take JSON up to 64 KiB (`413 TOO_LARGE`, `415 UNSUPPORTED_TYPE` for another type).
 - **Type is sniffed, never trusted.** The first bytes decide the type; anything not in `ALLOWED_TYPES` is rejected with `415`. The stored name's extension is rewritten to match.
 - **Text data files are opt-in.** `text/csv` and `application/x-ndjson` (for data exports) are accepted only when listed in `ALLOWED_TYPES`, the declared name ends in `.csv` / `.ndjson` (bytes cannot tell them apart) and the leading bytes are valid UTF-8 text without control bytes; NDJSON must start with `{` or `[`. Magic bytes still win, and these files are always served as attachments.
 - **Spreadsheets are opt-in.** `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` (XLSX exports from atc-export) is accepted only when listed in `ALLOWED_TYPES`; it is recognised as a ZIP whose first entry is an OOXML package part (`[Content_Types].xml`, `_rels/.rels`, `docProps/`, `xl/`), so other OOXML packages are stored under this type too and plain ZIP archives stay refused. Always served as an attachment.
@@ -70,7 +70,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
 | GET | `/v1/files?limit=&cursor=&owner=&deleted=&q=&mime=&sha256=&tag=` | API key | Own files, newest first; admin keys see every key's files, `owner` narrows. `deleted=true` lists the trash instead (soft-deleted, not yet purged; `deletedAt` set, `urls` null). `q` is a case-insensitive name substring, `mime`/`sha256`/`tag` exact; filters combine. |
 | GET / PATCH / DELETE | `/v1/files/:id` | API key | Metadata; change `visibility` / `name` / `tags` (the set is replaced); soft delete (`204`). |
 | DELETE | `/v1/files/:id?permanent=true` | admin key | Remove the row, its tags and, unless another file shares the bytes, the object and variants now; live or trashed; no undo. Audited as `atc-media.file.purge`. |
-| POST | `/v1/files/:id/restore` | API key | Undo a soft delete within the grace period. |
+| POST | `/v1/files/:id/restore` | API key | Undo a soft delete within the grace period; `507 QUOTA_EXCEEDED` when the file no longer fits its owner's quota. |
 | POST | `/v1/files/:id/urls?ttl=` | API key | Fresh URLs (signed for private files, `ttl` seconds, max 7 days). |
 | POST | `/v1/uploads` | API key | Create an upload ticket `{ visibility?, maxBytes?, allowedTypes?, name?, tags? }` → `{ token, uploadUrl, method: "PUT", expiresAt, maxBytes, allowedTypes, chunked: null }`. With `totalBytes` (and optional `chunkSize`) the ticket is a chunked session and `chunked` carries `{ totalBytes, chunkSize, chunkCount }`; limit and quota are checked here. |
 | PUT | `/v1/uploads/:token?name=` | ticket | Direct upload from a browser. Single use, constrained by the ticket. `201` with `file`. |
