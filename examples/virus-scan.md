@@ -40,7 +40,7 @@ curl -X PUT "$MEDIA/v1/files?name=eicar.csv" -H "Authorization: Bearer $KEY" --d
   "details": { "quarantineId": "qua_mgx1k2ab0123456789abcdef", "signature": "Eicar-Test-Signature" } } }
 ```
 
-Status `422`. No file record is created, the key's quota is not charged, and the bytes move to `DATA_DIR/quarantine/<id>`. They are never served.
+Status `422`. No file record is created, the key's quota is not charged, and the bytes move to `DATA_DIR/quarantine/<id>`. They are never served. Uploads of an [end user](../README.md) count towards what their trash and quarantine may hold (one more quota); an infected upload beyond that is refused the same way but not kept, and `details` has no `quarantineId`.
 
 ## Review the quarantine (admin key)
 

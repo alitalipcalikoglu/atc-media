@@ -116,6 +116,8 @@ export class MediaService {
     /** Files about to be recorded, and chunks being received: both count against the owner's quota before the database knows them. */
     this.committing = new QuotaReservations();
     this.receiving = new QuotaReservations();
+    /** Infected uploads on their way into the quarantine. */
+    this.quarantining = new QuotaReservations();
   }
 
   // ---------------------------------------------------------------- upload
@@ -177,6 +179,20 @@ export class MediaService {
     const used = (stored ? this.files.usedBytes(owner) : this.#countedBytes(owner, quota)) + this.committing.held(owner);
     if (used + size > quota) throw new MediaError('QUOTA_EXCEEDED', `${what} would exceed the storage quota of ${quota} bytes`, { quotaBytes: quota, usedBytes: used });
     return this.committing.take(owner, size);
+  }
+
+  /**
+   * Reserve room in the quarantine, or null when the upload may not be kept: several infected uploads
+   * of an end user can pass the first quota check together. A key of its own has no bound here, as in
+   * `#countedBytes`.
+   * @param {OwnerRef} owner @param {number} size @returns {(() => void)|null}
+   */
+  #holdQuarantine(owner, size) {
+    const quota = this.quotaFor(owner.apiKeyId);
+    if (quota === null || (owner.endUserId ?? null) === null) return () => {};
+    const kept = this.files.retainedBytes(owner) + this.quarantining.held(owner) + size;
+    if (this.files.usedBytes(owner) + this.committing.held(owner) + Math.max(0, kept - quota) > quota) return null;
+    return this.quarantining.take(owner, size);
   }
 
   /**
@@ -245,10 +261,17 @@ export class MediaService {
           }
         }
         if (verdict && !verdict.clean) {
+          const kept = this.#holdQuarantine(owner, size);
+          if (!kept) {
+            this.log.warn({ signature: verdict.signature, ...owner, sha256 }, 'infected upload discarded: no quarantine room left for its owner');
+            throw new MediaError('INFECTED', `the file contains malware (${verdict.signature}); it was not kept`, { signature: verdict.signature });
+          }
+          release = kept;
           const id = Ids.create('qua', this.now());
           const name = FileName.sanitize(o.name, mime);
           await this.storage.quarantine(/** @type {any} */ (tempKey), id);
           this.files.quarantineAdd({ id, ...owner, name, mime, size, sha256, signature: /** @type {string} */ (verdict.signature) }, this.now());
+          release(); // the row counts from here on
           this.log.warn({ quarantineId: id, signature: verdict.signature, ...owner, sha256 }, 'infected upload quarantined');
           throw new MediaError('INFECTED', `the file contains malware (${verdict.signature}); it was quarantined`, { quarantineId: id, signature: verdict.signature });
         }

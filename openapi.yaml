@@ -1340,7 +1340,8 @@ components:
         `INVALID_IMAGE` — the sniffed type is a raster image format, but the bytes fail to decode,
         have no dimensions, or exceed `MAX_IMAGE_PIXELS` (decompression-bomb guard). Or, with
         `CLAMD_HOST` set, `INFECTED` — the virus scan found malware; the upload was moved to the
-        quarantine and `details` carries `{quarantineId, signature}`.
+        quarantine and `details` carries `{quarantineId, signature}` (no `quarantineId` when an end user's
+        quarantine room is used up: the upload was discarded).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
