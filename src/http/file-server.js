@@ -1,5 +1,6 @@
 import { FileName } from '../domain/file-name.js';
 import { TypeSniffer } from '../storage/type-sniffer.js';
+import { Cors } from './cors.js';
 
 /** @typedef {import('../types.js').FileRecord} FileRecord */
 /** @typedef {import('../storage/storage.js').Storage} Storage */
@@ -11,6 +12,9 @@ import { TypeSniffer } from '../storage/type-sniffer.js';
  * through {@link Storage#open} — never touches a filesystem path itself.
  */
 export class FileServer {
+  /** Request headers {@link send} reads. */
+  static REQUEST_HEADERS = ['Range', 'If-None-Match'];
+
   static PUBLIC_CACHE = 'public, max-age=31536000, immutable';
   static PRIVATE_CACHE = 'private, max-age=0, no-store';
 
@@ -40,12 +44,12 @@ export class FileServer {
     reply.header('content-security-policy', "default-src 'none'; sandbox");
     if (!inline) reply.header('x-frame-options', 'DENY');
 
-    if (request.headers['if-none-match']?.split(',').map((s) => s.trim()).includes(etag)) {
+    if (Cors.header(request, 'If-None-Match')?.split(',').map((s) => s.trim()).includes(etag)) {
       reply.code(304).send();
       return 0;
     }
 
-    const range = FileServer.#parseRange(request.headers.range, target.size);
+    const range = FileServer.#parseRange(Cors.header(request, 'Range'), target.size);
     if (range === 'unsatisfiable') {
       reply.header('content-range', `bytes */${target.size}`);
       reply.code(416).send();

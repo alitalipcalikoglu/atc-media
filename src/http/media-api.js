@@ -149,8 +149,8 @@ export class MediaApi {
       capabilities: ['content-dedup', 'signed-urls', 'ticketed-uploads', 'chunked-uploads', 'soft-delete', 'hard-delete', 'search', 'tags', 'variants', 'end-user-owners', ...(config.clamd ? ['virus-scan'] : []), ...(this.outbox?.enabled ? ['file-events'] : [])],
       schemaVersion: this.db.schemaVersion,
     });
-    this.#registerDelivery(app);
-    await app.register(async (uploads) => this.#registerTicketUpload(MediaApi.streamed(uploads)));
+    await app.register(async (delivery) => this.#registerDelivery(this.cors.routes(delivery)));
+    await app.register(async (uploads) => this.#registerTicketUpload(this.cors.routes(MediaApi.streamed(uploads))));
     await app.register((api) => this.#registerV1(api), { prefix: '/v1' });
     await app.register((ops) => this.#registerMetrics(ops));
     return app;
@@ -197,8 +197,8 @@ export class MediaApi {
    * @param {FastifyRequest} request
    */
   static #fileName(request) {
-    const header = request.headers['x-file-name'];
-    if (typeof header !== 'string' || !header) return null;
+    const header = Cors.header(request, 'X-File-Name');
+    if (!header) return null;
     try {
       return decodeURIComponent(header);
     } catch {
@@ -224,7 +224,7 @@ export class MediaApi {
       return reply;
     };
     /** @type {import('fastify').RouteShorthandOptions} */
-    const opts = { schema: { params: Schemas.idVariantParams, querystring: Schemas.downloadQuery }, logLevel: 'warn' };
+    const opts = { schema: { params: Schemas.idVariantParams, querystring: Schemas.downloadQuery }, config: { browserHeaders: FileServer.REQUEST_HEADERS }, logLevel: 'warn' };
     app.get('/files/:id/:variant', opts, handler);
   }
 
@@ -246,29 +246,28 @@ export class MediaApi {
       if (request.apiKeyId) this.service.assertTicketOwner(token(request), this.#scope(request));
     });
     const token = (/** @type {FastifyRequest} */ request) => /** @type {{ token: string }} */ (request.params).token;
-    app.put('/v1/uploads/:token', { schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
+    app.put('/v1/uploads/:token', { config: { browserHeaders: ['Content-Type', 'X-File-Name'] }, schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
       const q = /** @type {{ name?: string }} */ (request.query);
       const f = await this.service.uploadWithTicket(token(request), /** @type {NodeJS.ReadableStream} */ (request.raw), { name: q.name ?? MediaApi.#fileName(request) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });
     });
-    app.get('/v1/uploads/:token', { schema: { params: Schemas.tokenParams } }, async (request) => ({ upload: MediaApi.#sessionView(this.service.uploadStatus(token(request))) }));
-    app.put('/v1/uploads/:token/chunks/:index', { schema: { params: Schemas.chunkParams } }, async (request) => {
-      const header = request.headers['x-chunk-sha256'];
-      const sha256 = typeof header === 'string' && /^[0-9a-fA-F]{64}$/.test(header) ? header : undefined;
-      if (typeof header === 'string' && !sha256) throw new MediaError('INVALID_ARGUMENT', 'X-Chunk-Sha256 must be 64 hex characters');
+    app.get('/v1/uploads/:token', { config: { browserHeaders: [] }, schema: { params: Schemas.tokenParams } }, async (request) => ({ upload: MediaApi.#sessionView(this.service.uploadStatus(token(request))) }));
+    app.put('/v1/uploads/:token/chunks/:index', { config: { browserHeaders: ['Content-Type', 'X-Chunk-Sha256'] }, schema: { params: Schemas.chunkParams } }, async (request) => {
+      const sha256 = Cors.header(request, 'X-Chunk-Sha256');
+      if (sha256 !== undefined && !/^[0-9a-fA-F]{64}$/.test(sha256)) throw new MediaError('INVALID_ARGUMENT', 'X-Chunk-Sha256 must be 64 hex characters');
       const status = await this.service.putChunk(token(request), Number(/** @type {{ index: string }} */ (request.params).index), /** @type {NodeJS.ReadableStream} */ (request.raw), { sha256 });
       return { upload: MediaApi.#sessionView(status) };
     });
-    app.post('/v1/uploads/:token/complete', { schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
+    app.post('/v1/uploads/:token/complete', { config: { browserHeaders: ['Content-Type', 'X-File-Name'] }, schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
       const q = /** @type {{ name?: string }} */ (request.query);
       const f = await this.service.completeUpload(token(request), { name: q.name ?? MediaApi.#fileName(request) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });
     });
-    app.delete('/v1/uploads/:token', { schema: { params: Schemas.tokenParams } }, async (request, reply) => {
+    app.delete('/v1/uploads/:token', { config: { browserHeaders: [] }, schema: { params: Schemas.tokenParams } }, async (request, reply) => {
       await this.service.abortUpload(token(request));
       return reply.code(204).send();
     });

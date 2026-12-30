@@ -12,5 +12,7 @@ declare module 'fastify' {
     /** Opt in to Idempotency-Key replay (core Idempotency); never on routes answering with secrets. */
     idempotent?: boolean;
     audit?: import('@atc-web/atc-service-core/audit').AuditRouteConfig;
+    /** Request headers a browser may send to this route, required on every route in a scope of `Cors.routes`. */
+    browserHeaders?: string[];
   }
 }

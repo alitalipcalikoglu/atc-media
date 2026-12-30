@@ -23,7 +23,7 @@ curl -s -X POST $MEDIA/v1/uploads -H "Authorization: Bearer $KEY" -H "Content-Ty
 
 ## 2. Send the chunks
 
-Every chunk but the last is exactly `chunkSize` bytes; the last is the remainder. Any order, in parallel, with the ticket as the only credential (CORS applies as for plain tickets):
+Every chunk but the last is exactly `chunkSize` bytes; the last is the remainder. Any order, in parallel, with the ticket as the only credential (CORS applies as for plain tickets; `X-Chunk-Sha256` and the `DELETE` that aborts a session pass the preflight too):
 
 ```js
 const { uploadUrl, chunked } = ticket;

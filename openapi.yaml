@@ -803,7 +803,8 @@ paths:
         Ticket-only auth: **no `Authorization` header is needed** — the `{token}` path
         segment is the credential, matched against the hash of a live,
         unused, unexpired ticket from `POST /v1/uploads`. Designed to be called directly from a
-        browser (see the `Cors` allow-list for this route's CORS behaviour).
+        browser: with the page's origin in `CORS_ORIGINS`, a preflight allows every method and request
+        header of the ticket and download routes, `DELETE` and `X-Chunk-Sha256` included.
 
         Same raw-body semantics as `PUT /v1/files` (not `multipart/form-data`) and the same
         server-side type sniffing, default image re-encoding/metadata stripping, and filename

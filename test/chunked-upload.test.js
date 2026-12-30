@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
+import Fastify from 'fastify';
 import sharp from 'sharp';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { MediaError } from '../src/domain/errors.js';
+import { Cors } from '../src/http/cors.js';
 import { MediaApi } from '../src/http/media-api.js';
 import { TicketStore } from '../src/store/ticket-store.js';
 import { API_KEY, silentLog, streamOf, testMediaService } from './helpers.js';
@@ -24,6 +26,8 @@ after(async () => { await app.close(); t.cleanup(); });
 
 /** @param {Buffer} bytes @param {number} size */
 const split = (bytes, size) => Array.from({ length: Math.ceil(bytes.length / size) }, (_, i) => bytes.subarray(i * size, (i + 1) * size));
+/** The page a browser uploads from. */
+const ORIGIN = 'https://app.test.local';
 const sha = (/** @type {Buffer} */ b) => createHash('sha256').update(b).digest('hex');
 
 test('a chunked ticket fixes the size up front, chunks arrive in any order with optional checksums, complete assembles and stores the file once', async () => {
@@ -133,4 +137,35 @@ test('complete runs the full upload pipeline: an unrecognised type releases the 
   assert.deepEqual([res.statusCode, res.json().error.code], [415, 'UNSUPPORTED_TYPE']);
   const status = (await app.inject({ url: `/v1/uploads/${ticket.token}` })).json().upload;
   assert.deepEqual([status.complete, status.received.length], [true, 2], 'the session is still open with its chunks');
+});
+
+test('CORS: a preflight allows every method and header a browser may use on the ticket and delivery routes', async () => {
+  const token = 'x'.repeat(43);
+  for (const [method, url, headers] of /** @type {[string, string, string[]][]} */ ([
+    ['PUT', `/v1/uploads/${token}`, ['content-type', 'x-file-name']],
+    ['PUT', `/v1/uploads/${token}/chunks/0`, ['content-type', 'x-chunk-sha256']],
+    ['POST', `/v1/uploads/${token}/complete`, ['x-file-name']],
+    ['DELETE', `/v1/uploads/${token}`, []],
+    ['GET', '/files/fil_x/original', ['range', 'if-none-match']],
+    ['HEAD', '/files/fil_x/original', []],
+  ])) {
+    const res = await app.inject({ method: 'OPTIONS', url, headers: { origin: ORIGIN, 'access-control-request-method': method, 'access-control-request-headers': headers.join(',') } });
+    assert.equal(res.statusCode, 204);
+    assert.ok(String(res.headers['access-control-allow-methods']).split(', ').includes(method), `${method} ${url}`);
+    const allowed = String(res.headers['access-control-allow-headers']).toLowerCase().split(', ');
+    for (const h of headers) assert.ok(allowed.includes(h), `${h} on ${method} ${url}`);
+    assert.ok(!allowed.includes('authorization'), 'keys do not belong into a page');
+  }
+});
+
+test('CORS: a browser route cannot be added without saying which headers it takes, nor read one it does not say', async () => {
+  const scoped = Fastify();
+  const cors = new Cors([ORIGIN]);
+  await assert.rejects(async () => { await scoped.register(async (s) => { cors.routes(s).patch('/v1/uploads/:token', async () => 'ok'); }); }, /must declare config\.browserHeaders/);
+  const other = Fastify();
+  await other.register(async (s) => { cors.routes(s).patch('/x', { config: { browserHeaders: ['X-A'] } }, async (request) => [Cors.header(request, 'X-A'), Cors.header(request, 'X-B')]); });
+  assert.equal((await other.inject({ method: 'PATCH', url: '/x', headers: { 'x-a': '1' } })).statusCode, 500);
+  assert.deepEqual([[...cors.allowMethods], [...cors.allowHeaders]], [['OPTIONS', 'PATCH'], ['X-A']]);
+  // Handlers read headers through Cors.header only; the key check serves callers that are no browsers.
+  for (const file of ['media-api.js', 'file-server.js']) assert.doesNotMatch(readFileSync(new URL(`../src/http/${file}`, import.meta.url), 'utf8'), /\brequest\.(raw\.)?headers\b/, file);
 });
