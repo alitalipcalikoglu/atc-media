@@ -67,7 +67,7 @@ export class Database extends CoreDatabase {
     `,
     `
     -- Search, tags, chunked uploads and file events.
-    -- name_norm: the lower-cased name, filled for every existing row and kept in step by FileStore;
+    -- name_norm: the lower-cased name, filled for every existing row and kept in step by FileStore (folded since migration 7);
     -- GET /v1/files?q= matches against it so the search is case-insensitive.
     ALTER TABLE files ADD COLUMN name_norm TEXT;
     UPDATE files SET name_norm = lower(name);
@@ -137,6 +137,11 @@ export class Database extends CoreDatabase {
 
     ALTER TABLE quarantine ADD COLUMN end_user_id TEXT;
     CREATE INDEX quarantine_owner ON quarantine (api_key_id, end_user_id);
+    `,
+    // 7: v1.49. name_norm is now the folded name (FileName.fold). SQL's lower() knows ASCII only, so
+    // names with other characters are cleared here and folded by FileStore on the same start.
+    `
+    UPDATE files SET name_norm = NULL WHERE name GLOB '*[^ -~]*';
     `,
   ];
 }

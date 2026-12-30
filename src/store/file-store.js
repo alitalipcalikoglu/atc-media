@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Ids } from '@atc-web/atc-service-core/ids';
+import { FileName } from '../domain/file-name.js';
 import { Owner } from '../domain/owner.js';
 
 /** @typedef {{ sha256: string, delete_token: string }} MarkedBlobRow */
@@ -18,7 +19,7 @@ import { Owner } from '../domain/owner.js';
  * @property {number} limit
  * @property {{ createdAt: number, id: string }} [before]
  * @property {boolean} [deleted]   The trash instead of the live files.
- * @property {string} [q]          Case-insensitive name substring.
+ * @property {string} [q]          Name substring, case and accents ignored ({@link FileName.fold}).
  * @property {string} [mime]       Exact sniffed type.
  * @property {string} [sha256]     Exact content hash.
  * @property {string} [tag]        Files carrying this tag.
@@ -64,7 +65,9 @@ export class FileStore {
       fileSoftDelete: db.prepare(`UPDATE files SET deleted_at = ? WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NULL`),
       fileRestore: db.prepare(`UPDATE files SET deleted_at = NULL WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NOT NULL`),
       fileSetVisibility: db.prepare(`UPDATE files SET visibility = ? WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NULL`),
-      fileSetName: db.prepare(`UPDATE files SET name = ?, name_norm = lower(?) WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NULL`),
+      fileSetName: db.prepare(`UPDATE files SET name = ?, name_norm = ? WHERE id = ? AND api_key_id = ? AND end_user_id IS ? AND deleted_at IS NULL`),
+      unfolded: db.prepare('SELECT id, name FROM files WHERE name_norm IS NULL'),
+      setNorm: db.prepare('UPDATE files SET name_norm = ? WHERE id = ?'),
       fileSetOwner: db.prepare('UPDATE files SET api_key_id = ?, end_user_id = ? WHERE id = ?'),
       liveBytes: db.prepare('SELECT COALESCE(SUM(b.size), 0) AS n FROM files f JOIN blobs b ON b.sha256 = f.blob_sha256 WHERE f.api_key_id = ? AND f.end_user_id IS ? AND f.deleted_at IS NULL'),
       retainedBytes: db.prepare(`SELECT (SELECT COALESCE(SUM(b.size), 0) FROM files f JOIN blobs b ON b.sha256 = f.blob_sha256 WHERE f.api_key_id = ? AND f.end_user_id IS ? AND f.deleted_at IS NOT NULL)
@@ -89,6 +92,13 @@ export class FileStore {
       confirmDelete: db.prepare(`DELETE FROM blobs WHERE sha256 = ? AND delete_token = ?`),
       stats: db.prepare(`SELECT (SELECT COUNT(*) FROM files WHERE deleted_at IS NULL) AS files, (SELECT COUNT(*) FROM blobs) AS blobs, (SELECT COALESCE(SUM(size), 0) FROM blobs) AS bytes`),
     };
+    this.#foldNames();
+  }
+
+  /** Migration 7 leaves the search form of names SQL cannot fold empty; fill it once, in one transaction. */
+  #foldNames() {
+    const rows = /** @type {{ id: string, name: string }[]} */ (this.stmt.unfolded.all());
+    if (rows.length) this.db.transaction(() => { for (const r of rows) this.stmt.setNorm.run(FileName.fold(r.name), r.id); });
   }
 
   /**
@@ -120,7 +130,7 @@ export class FileStore {
     const id = Ids.create('fil');
     return this.db.transaction(() => {
       this.stmt.blobUpsert.run(blob.sha256, blob.size, blob.mime, blob.width, blob.height, now);
-      this.stmt.fileInsert.run(id, apiKeyId, endUserId, blob.sha256, blob.mime, name, name.toLowerCase(), visibility, now);
+      this.stmt.fileInsert.run(id, apiKeyId, endUserId, blob.sha256, blob.mime, name, FileName.fold(name), visibility, now);
       for (const tag of tags) this.stmt.tagInsert.run(id, tag);
       const record = /** @type {FileRecord} */ (this.stmt.fileById.get(id));
       within?.(id);
@@ -153,7 +163,7 @@ export class FileStore {
     /** @type {(string|number)[]} */ const args = [];
     if (apiKeyId !== null) { where.push('f.api_key_id = ?'); args.push(apiKeyId); }
     if (endUserId === null) where.push('f.end_user_id IS NULL'); else if (endUserId !== undefined) { where.push('f.end_user_id = ?'); args.push(endUserId); }
-    if (q !== undefined) { where.push("f.name_norm LIKE ? ESCAPE '\\'"); args.push(`%${q.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`); }
+    if (q !== undefined) { where.push("f.name_norm LIKE ? ESCAPE '\\'"); args.push(`%${FileName.fold(q).replace(/[\\%_]/g, (c) => `\\${c}`)}%`); }
     if (mime !== undefined) { where.push('f.mime = ?'); args.push(mime); }
     if (sha256 !== undefined) { where.push('b.sha256 = ?'); args.push(sha256); }
     if (tag !== undefined) { where.push('EXISTS (SELECT 1 FROM file_tags t WHERE t.file_id = f.id AND t.tag = ?)'); args.push(tag); }
@@ -215,7 +225,7 @@ export class FileStore {
     return this.db.transaction(() => {
       let changed = false;
       if (patch.visibility !== undefined) changed = this.stmt.fileSetVisibility.run(patch.visibility, id, key, user).changes === 1 || changed;
-      if (patch.name !== undefined) changed = this.stmt.fileSetName.run(patch.name, patch.name, id, key, user).changes === 1 || changed;
+      if (patch.name !== undefined) changed = this.stmt.fileSetName.run(patch.name, FileName.fold(patch.name), id, key, user).changes === 1 || changed;
       if (patch.tags !== undefined) {
         const f = this.byId(id);
         if (f && Owner.owns(f, owner) && f.deleted_at === null) {

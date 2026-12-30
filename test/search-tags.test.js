@@ -80,3 +80,13 @@ test('PATCH tags replaces the set; limits and shapes are enforced on upload and 
   assert.deepEqual(Tags.fromCsv(undefined), undefined);
   assert.throws(() => Tags.normalize(['tab\there']), /control/);
 });
+
+test('q= finds Turkish names in any case and spelling, after the upload and after a rename', async () => {
+  const put = await app.inject({ method: 'PUT', url: `/v1/files?name=${encodeURIComponent('IĞDIR İLANI')}`, headers: auth, payload: '%PDF-1.4 ilan' });
+  const { id } = put.json().file;
+  for (const q of ['ığdır', 'IĞDIR', 'igdir', 'ilanı', 'İLANI', 'ı\u011fd'.normalize('NFD')]) assert.deepEqual(await ids(`q=${encodeURIComponent(q)}`), [id], `uploaded: ${q}`);
+  await app.inject({ method: 'PATCH', url: `/v1/files/${id}`, headers: auth, payload: { name: 'Çağrı ŞİŞLİ' } });
+  for (const q of ['çağrı', 'ÇAĞRI', 'şişli', 'ŞİŞLİ', 'sisli']) assert.deepEqual(await ids(`q=${encodeURIComponent(q)}`), [id], `renamed: ${q}`);
+  assert.deepEqual(await ids('q=igdir'), [], 'the old name is gone');
+  await app.inject({ method: 'DELETE', url: `/v1/files/${id}`, headers: auth });
+});

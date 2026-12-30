@@ -17,7 +17,7 @@ test('migration 4: the search column, tags, chunk and outbox tables and their in
   v3.close();
 
   const fresh = new Database(':memory:');
-  assert.equal(fresh.schemaVersion, 6);
+  assert.equal(fresh.schemaVersion, 7);
   const columns = (/** @type {string} */ table) => /** @type {{ name: string }[]} */ (fresh.prepare(`PRAGMA table_info(${table})`).all()).map((c) => c.name);
   assert.ok(columns('files').includes('name_norm'));
   assert.deepEqual(columns('upload_tickets').slice(-4), ['total_bytes', 'chunk_size', 'tags', 'end_user_id']);
@@ -39,7 +39,7 @@ test('migration 4 on a populated v3 database: name_norm is the lower-cased name 
     v3.prepare("INSERT INTO files (id, api_key_id, blob_sha256, name, visibility, created_at) VALUES ('fil_000001aaaaaaaaaaaaaaaa', 'k', ?, 'Hero Banner.png', 'public', 1)").run('a'.repeat(64));
     v3.close();
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 6);
+    assert.equal(db.schemaVersion, 7);
     assert.equal(/** @type {any} */ (db.prepare("SELECT name_norm FROM files WHERE id = 'fil_000001aaaaaaaaaaaaaaaa'").get()).name_norm, 'hero banner.png');
     const files = new FileStore(db);
     assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'BANNER' }).map((f) => [f.id, JSON.parse(f.tags_json)]), [['fil_000001aaaaaaaaaaaaaaaa', []]]);
@@ -96,6 +96,32 @@ test('migration 6: rows from before it keep their key and have no end user; ever
       assert.match(text, new RegExp(`USING INDEX ${index} `), text);
       assert.doesNotMatch(text, /TEMP B-TREE FOR (LAST|ORDER)/, text);
     }
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migration 7: files named before it are found by any spelling of their Turkish name, renamed ones included', () => {
+  class V6Database extends Database {
+    static MIGRATIONS = Database.MIGRATIONS.slice(0, 6);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'media-mig-'));
+  try {
+    const v6 = new V6Database(`${dir}/media.db`);
+    v6.prepare("INSERT INTO blobs (sha256, size, mime, created_at) VALUES (?, 10, 'image/png', 1)").run('a'.repeat(64));
+    // One stored on upload (JavaScript lower case), one after a rename (SQL lower(), ASCII only), one plain.
+    for (const [n, name, norm] of [[1, 'ŞİRKET.png', 'şi̇rket.png'], [2, 'ŞIK ÇATI.png', 'ŞIk ÇatI.png'], [3, 'Plain.png', 'plain.png']]) {
+      v6.prepare("INSERT INTO files (id, api_key_id, blob_sha256, name, name_norm, visibility, created_at) VALUES (?, 'k', ?, ?, ?, 'public', ?)").run(`fil_00000${n}aaaaaaaaaaaaaaaa`, 'a'.repeat(64), name, norm, Number(n));
+    }
+    v6.close();
+    const db = new Database(`${dir}/media.db`);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM files WHERE name_norm IS NULL').get()?.n, 2, 'only the names SQL cannot fold are redone');
+    const files = new FileStore(db);
+    const found = (/** @type {string} */ q) => files.list({ apiKeyId: 'k', limit: 10, q }).map((f) => f.name);
+    for (const q of ['şirket', 'ŞİRKET', 'sirket']) assert.deepEqual(found(q), ['ŞİRKET.png'], q);
+    for (const q of ['şık', 'çatı', 'ŞIK ÇATI', 'cati']) assert.deepEqual(found(q), ['ŞIK ÇATI.png'], q);
+    assert.deepEqual(found('PLAIN'), ['Plain.png']);
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

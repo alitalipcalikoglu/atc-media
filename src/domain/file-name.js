@@ -19,6 +19,15 @@ export class FileName {
   }
 
   /**
+   * The form names are searched in: accents dropped, `ı` and `İ` read as `i`, lower-cased, so `sirket`,
+   * `ŞİRKET` and a name whose accents arrive as separate characters (macOS) all match `Şirket.pdf`.
+   * @param {string} text
+   */
+  static fold(text) {
+    return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i').toLowerCase().normalize('NFC');
+  }
+
+  /**
    * RFC 6266 Content-Disposition with an ASCII fallback and a UTF-8 filename*.
    * @param {'inline'|'attachment'} type
    * @param {string} name
