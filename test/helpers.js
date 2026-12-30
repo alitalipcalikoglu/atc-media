@@ -69,7 +69,7 @@ export const silentLog = /** @type {any} */ (new Proxy({}, {
  */
 export async function testMediaService(envOverrides = {}, deps = {}) {
   const { FileStore } = await import('../src/store/file-store.js');
-  const { Outbox } = await import('../src/outbox.js');
+  const { Outbox } = await import('@atc-web/atc-service-core/outbox');
   const { TicketStore } = await import('../src/store/ticket-store.js');
   const { ImageProcessor } = await import('../src/domain/image-processor.js');
   const { MediaService } = await import('../src/domain/media-service.js');
@@ -77,7 +77,7 @@ export async function testMediaService(envOverrides = {}, deps = {}) {
   const config = testConfig(envOverrides);
   const { dir, cleanup } = tempDir();
   const db = testDb();
-  const outbox = deps.events ? new Outbox(db) : null;
+  const outbox = deps.events ? new Outbox(db, { source: 'atc-media' }) : null;
   const files = new FileStore(db, { outbox });
   const tickets = new TicketStore(db);
   const storage = await testStorage(dir);

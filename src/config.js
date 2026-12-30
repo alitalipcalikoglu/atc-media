@@ -1,6 +1,7 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ApiKeyAuth } from './http/api-key-auth.js';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
+import { WebhookOutClient } from '@atc-web/atc-service-core/events';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 /** @typedef {import('./types.js').VariantSpec} VariantSpec */
@@ -212,23 +213,8 @@ export class Config {
       adminKeys,
       maxChunkBytes: r.integer('MAX_CHUNK_BYTES', 8 * 1024 * 1024, { min: 64 * 1024, max: 1024 * 1024 * 1024 }),
       uploadTtlMinutes: r.integer('UPLOAD_TTL_MINUTES', 60, { min: 1, max: 1440 }),
-      webhookOut: Config.#parseWebhookOut(r),
+      webhookOut: WebhookOutClient.parseEnv(r, { timeoutMs: Config.DEFAULT_WEBHOOK_TIMEOUT_MS, maxTimeoutMs: 30_000, minKeyLength: Config.MIN_SECRET_LENGTH }),
     });
-  }
-
-  /**
-   * atc-webhook-out for file events: `WEBHOOK_OUT_URL` (https only, see EnvReader#url) and
-   * `WEBHOOK_OUT_API_KEY` together, or neither for no events.
-   * @param {EnvReader} r
-   * @returns {{ url: string, apiKey: string, timeoutMs: number }|null}
-   */
-  static #parseWebhookOut(r) {
-    const url = r.url('WEBHOOK_OUT_URL');
-    const apiKey = r.optional('WEBHOOK_OUT_API_KEY');
-    if (!url && !apiKey) return null;
-    if (!url || !apiKey) throw new ConfigError('WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY must be set together');
-    if (apiKey.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`WEBHOOK_OUT_API_KEY must be at least ${Config.MIN_SECRET_LENGTH} characters`);
-    return { url, apiKey, timeoutMs: r.integer('WEBHOOK_OUT_TIMEOUT_MS', Config.DEFAULT_WEBHOOK_TIMEOUT_MS, { min: 500, max: 30_000 }) };
   }
 
   /**

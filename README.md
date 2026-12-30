@@ -187,7 +187,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Config`, `VariantPreset` | `src/config.js` | Validated environment, preset parsing |
 | `Database` | `src/db.js` | SQLite connection, migrations, transactions |
 | `FileStore`, `TicketStore` | `src/store/` | Blobs, files, tags, search; upload tickets and chunked sessions; `FileStore`'s two-phase mark/finalize purge protocol (Stage 8.1) closes the purge-vs-concurrent-upload race — see `docs/READINESS.md`; every file change writes its event to the outbox in the same transaction |
-| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | File events: durable rows, at-least-once delivery to atc-webhook-out with backoff and idempotency keys; dead events are listed, requeued and pruned |
+| `Outbox`, `WebhookOutClient` | `@atc-web/atc-service-core` | File events: durable rows, at-least-once delivery to atc-webhook-out with backoff and idempotency keys; dead events are listed, requeued and pruned |
 | `Owner` | `src/domain/owner.js` | Key plus end user: ownership comparison, end-user id format |
 | `QuotaReservations` | `src/domain/quota-reservations.js` | Bytes held by running uploads, so concurrent ones cannot pass the quota together |
 | `Tags` | `src/domain/tags.js` | Tag shape and normalisation (20 x 40 characters, no commas) |

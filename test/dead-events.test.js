@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
+import { Outbox } from '@atc-web/atc-service-core/outbox';
 import { MediaApi } from '../src/http/media-api.js';
 import { Maintenance } from '../src/maintenance.js';
-import { Outbox } from '../src/outbox.js';
 import { API_KEY, silentLog, streamOf, testDb, testMediaService } from './helpers.js';
 
 const WRITE_KEY = 'w'.repeat(40);
@@ -12,8 +12,7 @@ const DAY = 86_400_000;
 
 /** @param {Outbox} outbox @param {number} now */
 function kill(outbox, now) {
-  outbox.db.prepare('UPDATE outbox SET attempts = ? WHERE sent_at IS NULL').run(Outbox.MAX_ATTEMPTS - 1);
-  for (const e of outbox.due(now, 100)) outbox.markFailed(e, 'atc-webhook-out responded 503', now);
+  outbox.db.prepare('UPDATE outbox SET attempts = ?, last_error = ?, dead_at = ? WHERE sent_at IS NULL').run(Outbox.MAX_ATTEMPTS, 'atc-webhook-out responded 503', now);
 }
 
 test('dead file events: listed newest first with paging, requeued by seq or all; admin only, audited, counted', async () => {
@@ -24,9 +23,9 @@ test('dead file events: listed newest first with paging, requeued by seq or all;
   const headers = { authorization: `Bearer ${API_KEY}` };
   try {
     const now = t.clock.now;
-    for (let i = 1; i <= 3; i++) outbox.add('file.created', { id: `fil_${i}` }, now);
+    for (let i = 1; i <= 3; i++) outbox.add('file.created', { id: `fil_${i}` }, { now });
     kill(outbox, now);
-    outbox.add('file.deleted', { id: 'fil_9' }, now); // alive
+    outbox.add('file.deleted', { id: 'fil_9' }, { now }); // alive
     const get = async (/** @type {string} */ q) => (await app.inject({ url: `/v1/outbox/dead${q}`, headers })).json();
     const page = await get('?limit=2');
     assert.deepEqual(page.items.map((/** @type {any} */ e) => e.seq), [3, 2]);
@@ -55,19 +54,20 @@ test('maintenance drops delivered and dead events after the retention; with deli
   const outbox = /** @type {Outbox} */ (t.outbox);
   try {
     const old = Date.now() - 8 * DAY;
-    outbox.add('file.created', { id: 'a' }, old);
-    outbox.markSent(1, old);
-    outbox.add('file.created', { id: 'b' }, old);
+    const sent = (/** @type {number} */ seq, /** @type {number} */ at) => outbox.db.prepare('UPDATE outbox SET sent_at = ? WHERE seq = ?').run(at, seq);
+    outbox.add('file.created', { id: 'a' }, { now: old });
+    sent(1, old);
+    outbox.add('file.created', { id: 'b' }, { now: old });
     kill(outbox, old);
-    outbox.add('file.created', { id: 'c' }, old); // waiting, however old
-    outbox.add('file.created', { id: 'd' }, Date.now() - DAY);
-    outbox.markSent(4, Date.now() - DAY);
+    outbox.add('file.created', { id: 'c' }, { now: old }); // waiting, however old
+    outbox.add('file.created', { id: 'd' }, { now: Date.now() - DAY });
+    sent(4, Date.now() - DAY);
     await new Maintenance({ service: t.service, log: silentLog, outbox }).run();
     assert.deepEqual(t.db.prepare('SELECT seq FROM outbox ORDER BY seq').all().map((r) => r.seq), [3, 4]);
 
     const db = testDb();
-    new Outbox(db).add('file.created', { id: 'x' }, old);
-    const off = new Outbox(db, { enabled: false });
+    new Outbox(db, { source: 'atc-media' }).add('file.created', { id: 'x' }, { now: old });
+    const off = new Outbox(db, { source: 'atc-media', enabled: false });
     off.add('file.created', { id: 'y' });
     assert.deepEqual([off.stats().pending, off.prune(Date.now() - 7 * DAY), off.stats().pending], [1, 1, 0]);
     assert.ok(await t.service.upload(streamOf('%PDF-1.4 x'), { apiKeyId: 'test' }));

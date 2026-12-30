@@ -88,7 +88,7 @@ export class MediaApi {
    * @param {import('../db.js').Database} deps.db
    * @param {import('../store/file-store.js').FileStore} deps.files
    * @param {import('../store/ticket-store.js').TicketStore|null} [deps.tickets]  For the open-sessions metric.
-   * @param {import('../outbox.js').Outbox|null} [deps.outbox]  Its dead events are listed and requeued here; also the outbox metric and the `file-events` capability.
+   * @param {import('@atc-web/atc-service-core/outbox').Outbox|null} [deps.outbox]  Its dead events are listed and requeued here; also the outbox metric and the `file-events` capability.
    * @param {import('../types.js').Logger} [deps.logger]
    * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
    * @param {string} deps.version
@@ -319,7 +319,7 @@ export class MediaApi {
     return { id: q.id, owner: q.api_key_id, endUser: q.end_user_id, name: q.name, mime: q.mime, size: q.size, sha256: q.sha256, signature: q.signature, createdAt: new Date(q.created_at).toISOString() };
   }
 
-  /** @param {import('../types.js').OutboxRow} e */
+  /** @param {import('@atc-web/atc-service-core/outbox').OutboxRow} e */
   static #deadEventView(e) {
     return { seq: e.seq, type: e.type, data: JSON.parse(e.data), attempts: e.attempts, lastError: e.last_error, createdAt: new Date(e.created_at).toISOString(), deadAt: new Date(/** @type {number} */ (e.dead_at)).toISOString() };
   }

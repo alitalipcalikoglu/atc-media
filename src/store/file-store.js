@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { Ids } from '@atc-web/atc-service-core/ids';
 import { Owner } from '../domain/owner.js';
-import { Outbox } from '../outbox.js';
 
 /** @typedef {{ sha256: string, delete_token: string }} MarkedBlobRow */
 
 /** @typedef {import('../db.js').Database} Database */
+/** @typedef {import('@atc-web/atc-service-core/outbox').Outbox} Outbox */
 /** @typedef {import('../types.js').BlobRow} BlobRow */
 /** @typedef {import('../types.js').FileRecord} FileRecord */
 /** @typedef {import('../types.js').Visibility} Visibility */
@@ -26,7 +26,7 @@ import { Outbox } from '../outbox.js';
 
 /**
  * Persistence for blobs (content-addressed objects), files (named references to blobs) and their
- * tags. Every change to a file row also writes its event to the {@link Outbox} in the same
+ * tags. Every change to a file row also writes its event to the outbox in the same
  * transaction, so a subscriber never sees an event without the change or a change without its event.
  */
 export class FileStore {
@@ -91,9 +91,22 @@ export class FileStore {
     };
   }
 
-  /** @param {string} type @param {FileRecord|undefined} f @param {number} now */
+  /**
+   * The event body for a file: the public view without URLs (a subscriber signs its own).
+   * @param {FileRecord} f
+   */
+  static eventData(f) {
+    const iso = (/** @type {number|null} */ ms) => (ms === null ? null : new Date(ms).toISOString());
+    return {
+      id: f.id, name: f.name, mime: f.mime, size: f.size, width: f.width, height: f.height, sha256: f.sha256,
+      visibility: f.visibility, owner: f.api_key_id, endUser: f.end_user_id, tags: JSON.parse(f.tags_json ?? '[]'),
+      createdAt: iso(f.created_at), deletedAt: iso(f.deleted_at),
+    };
+  }
+
+  /** `file.created`, `file.updated`, `file.deleted`, `file.restored` or `file.purged`. @param {string} type @param {FileRecord|undefined} f @param {number} now */
   #event(type, f, now) {
-    if (this.outbox && f) this.outbox.add(type, Outbox.fileData(f), now);
+    if (this.outbox && f) this.outbox.add(type, FileStore.eventData(f), { now });
   }
 
   /**

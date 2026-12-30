@@ -8,7 +8,7 @@ export class Maintenance {
   static OUTBOX_RETENTION_MS = 7 * 86_400_000;
 
   /**
-   * @param {{ service: import('./domain/media-service.js').MediaService, log: import('./types.js').Logger, outbox?: import('./outbox.js').Outbox|null }} deps  Without an outbox (the manual run of another process) its rows wait for the service's own next pass.
+   * @param {{ service: import('./domain/media-service.js').MediaService, log: import('./types.js').Logger, outbox?: import('@atc-web/atc-service-core/outbox').Outbox|null }} deps  Without an outbox (the manual run of another process) its rows wait for the service's own next pass.
    */
   constructor({ service, log, outbox = null }) {
     this.service = service;
