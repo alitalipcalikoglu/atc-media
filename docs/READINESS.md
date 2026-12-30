@@ -107,6 +107,8 @@ one half produces exactly the inconsistency named above.
 
 ## Metrics
 
+A key that acts for end users gets `403 FORBIDDEN` here: the numbers are totals over every owner.
+
 `GET /metrics`: `media_files`, `media_blobs`, `media_stored_bytes` are computed from the database
 at request time (durable). `media_uploads_total`, `media_downloads_total`,
 `media_downloaded_bytes_total` are process-local counters since start, explicitly not durable. `media_outbox{state="pending|dead"}`

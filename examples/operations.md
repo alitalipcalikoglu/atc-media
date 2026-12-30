@@ -13,6 +13,8 @@ curl -s $MEDIA/ready    # {"status":"ok"} when SQLite answers and the data direc
 curl -s $MEDIA/metrics -H "Authorization: Bearer $KEY"
 ```
 
+Any key works except one with the `enduser` flag (`403 FORBIDDEN`): the numbers are totals over every owner.
+
 ```
 media_files 12873
 media_blobs 12411
