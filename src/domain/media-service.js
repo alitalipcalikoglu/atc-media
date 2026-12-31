@@ -68,6 +68,23 @@ import { TicketStore } from '../store/ticket-store.js';
  */
 export class MediaService {
   /**
+   * The options a configuration stands for: one place for the service and for tools that run its
+   * maintenance from outside, so neither can forget one.
+   * @param {import('../config.js').Config} config
+   */
+  static optionsOf(config) {
+    return {
+      scanFailOpen: config.scanFailOpen, quarantineDays: config.quarantineDays,
+      publicBaseUrl: config.publicBaseUrl, maxUploadBytes: config.maxUploadBytes, keyMaxUploadBytes: config.keyMaxUploadBytes, keyQuotaBytes: config.keyQuotaBytes, defaultQuotaBytes: config.defaultQuotaBytes, minFreeBytes: config.minFreeBytes, allowedTypes: config.allowedTypes, variants: config.variants,
+      stripImageMetadata: config.stripImageMetadata, signedUrlTtlSec: config.signedUrlTtlSec, uploadTicketTtlSec: config.uploadTicketTtlSec,
+      deleteGraceMs: config.deleteGraceDays * 86_400_000,
+      maxConcurrentVariants: config.maxConcurrentVariants, variantWaitTimeoutMs: config.variantWaitTimeoutMs,
+      trashGraceMs: config.trashGraceMs, trashMaxEntries: config.trashMaxEntries,
+      maxChunkBytes: config.maxChunkBytes, uploadTtlMs: config.uploadTtlMinutes * 60_000,
+    };
+  }
+
+  /**
    * Stage 8.2: exactly one retry is provably sufficient, not an arbitrary bound. `healed` is false
    * only once purge's `detachForDelete` has already completed its one atomic rename for this
    * sha256 — the instant that happens the canonical path is guaranteed empty (nothing else can

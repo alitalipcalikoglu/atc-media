@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import { MediaError } from '../src/domain/errors.js';
+import { MediaService } from '../src/domain/media-service.js';
 import { streamOf, testImage, testMediaService } from './helpers.js';
 
 /** @param {Promise<unknown>} p @param {string} code */
@@ -288,5 +289,18 @@ test('the unfiltered admin list is read from an index without sorting', async ()
     const plan = t.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(1, 1, 'x', 10).map((/** @type {any} */ r) => r.detail).join('\n');
     assert.match(plan, /files_live/);
     assert.doesNotMatch(plan, /TEMP B-TREE/);
+  } finally { t.cleanup(); }
+});
+
+test('maintenance keeps quarantined uploads for QUARANTINE_DAYS, whoever builds the service from the configuration', async () => {
+  const scanner = { scan: async () => ({ clean: false, signature: 'Test' }) };
+  const t = await testMediaService({ QUARANTINE_DAYS: '365', ALLOWED_TYPES: 'text/csv' }, { scanner });
+  try {
+    await assert.rejects(t.service.upload(streamOf('a,b\n1,2\n'), { apiKeyId: 'k', name: 'v.csv', visibility: 'private' }), (/** @type {any} */ e) => e.code === 'INFECTED');
+    const fromOutside = new MediaService({ files: t.files, tickets: t.tickets, storage: t.storage, images: t.service.images, signer: t.service.signer, log: t.service.log, options: MediaService.optionsOf(t.config), now: () => t.clock.now });
+    t.clock.now += 60 * 86_400_000;
+    assert.equal((await fromOutside.purge()).quarantine, 0);
+    t.clock.now += 306 * 86_400_000;
+    assert.equal((await fromOutside.purge()).quarantine, 1);
   } finally { t.cleanup(); }
 });

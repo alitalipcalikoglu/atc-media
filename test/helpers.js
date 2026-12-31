@@ -88,15 +88,7 @@ export async function testMediaService(envOverrides = {}, deps = {}) {
     signer: new UrlSigner(config.signingSecret, config.signingSecretPrevious),
     log: silentLog,
     scanner: deps.scanner ?? null,
-    options: {
-      scanFailOpen: config.scanFailOpen, quarantineDays: config.quarantineDays,
-      publicBaseUrl: config.publicBaseUrl, maxUploadBytes: config.maxUploadBytes, keyQuotaBytes: config.keyQuotaBytes, defaultQuotaBytes: config.defaultQuotaBytes, minFreeBytes: config.minFreeBytes, allowedTypes: config.allowedTypes, variants: config.variants,
-      stripImageMetadata: config.stripImageMetadata, signedUrlTtlSec: config.signedUrlTtlSec, uploadTicketTtlSec: config.uploadTicketTtlSec,
-      deleteGraceMs: config.deleteGraceDays * 86_400_000,
-      maxConcurrentVariants: config.maxConcurrentVariants, variantWaitTimeoutMs: config.variantWaitTimeoutMs,
-      trashGraceMs: config.trashGraceMs, trashMaxEntries: config.trashMaxEntries,
-      maxChunkBytes: config.maxChunkBytes, uploadTtlMs: config.uploadTtlMinutes * 60_000,
-    },
+    options: MediaService.optionsOf(config),
     now: () => clock.now,
   });
   return { service, config, db, files, tickets, outbox, storage, clock, dir, cleanup };
