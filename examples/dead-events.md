@@ -31,6 +31,6 @@ Each gets a new set of attempts and goes out with the next pass, in `seq` order.
 ## Pitfalls
 
 - Send either `seqs` (at most 500) or `all: true`; anything else is `400 VALIDATION_FAILED`.
-- The idempotency key towards atc-webhook-out stays `atc-media:<seq>`, so an event it had accepted after all is not fanned out twice.
+- The idempotency key towards atc-webhook-out stays the same (`atc-media:<event id>`), so an event it had accepted after all is not fanned out twice.
 - Later events of the same file may have been delivered while this one was dead: a consumer can now see `file.created` after `file.deleted`. Read the file (`GET /v1/files/:id`) when the order matters.
 - Dead events are deleted 7 days after their last attempt.

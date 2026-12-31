@@ -143,5 +143,11 @@ export class Database extends CoreDatabase {
     `
     UPDATE files SET name_norm = NULL WHERE name GLOB '*[^ -~]*';
     `,
+    // 8: v1.50. The idempotency key at atc-webhook-out is a random id, not the seq: a restored database
+    // hands the same seqs out again. Existing rows keep the key they may already have been sent with.
+    `
+    ALTER TABLE outbox ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
+    UPDATE outbox SET event_id = CAST(seq AS TEXT);
+    `,
   ];
 }

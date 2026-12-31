@@ -55,7 +55,8 @@ test('the service delivers under its own name, and records nothing without WEBHO
   app.outbox.add('file.created', { id: 'fil_1' });
   /** @type {any[]} */ const sent = [];
   assert.equal(await app.outbox.publishDue({ send: async (e) => { sent.push(e); } }), 1);
-  assert.deepEqual(sent, [{ key: 'atc-media:1', type: 'file.created', data: { id: 'fil_1' } }]);
+  assert.match(sent[0].key, /^atc-media:[0-9a-f-]{36}$/);
+  assert.deepEqual(sent, [{ key: sent[0].key, type: 'file.created', data: { id: 'fil_1' } }]);
   app.db.close();
   const off = new Application(testConfig());
   off.outbox.add('file.created', { id: 'fil_1' });
