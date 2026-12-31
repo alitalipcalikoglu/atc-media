@@ -27,4 +27,7 @@ export class QuotaReservations {
       if (left > 0) this.#held.set(key, left); else this.#held.delete(key);
     };
   }
+
+  /** The bytes held for all owners together. */
+  get total() { let sum = 0; for (const n of this.#held.values()) sum += n; return sum; }
 }

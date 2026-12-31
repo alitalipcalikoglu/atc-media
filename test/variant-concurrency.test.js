@@ -17,6 +17,8 @@ class FakeImages {
 
   async normalize() { return { buffer: Buffer.from('normalized-original'), width: 100, height: 100 }; }
 
+  variantVersion() { return 'abcdef012345'; }
+
   /** @param {string|Buffer} input @param {import('../src/types.js').VariantSpec} spec */
   async variant(input, spec) {
     this.calls++;
@@ -64,7 +66,7 @@ test('variant generation: a thrown error propagates, releases its semaphore slot
     await assert.rejects(t.service.resolve(f, 'thumb'), /encoder blew up/);
     assert.equal(t.service.semaphore.active, 0, 'failed generation still releases its slot');
     assert.equal(t.service.inflight.size, 0, 'failure never leaves a poisoned in-flight entry');
-    assert.equal(await t.storage.stat({ kind: 'variant', sha256: f.sha256, name: 'thumb' }), null, 'no partial/corrupt variant under the final key');
+    assert.equal(await t.storage.stat({ kind: 'variant', sha256: f.sha256, name: 'thumb', version: 'abcdef012345' }), null, 'no partial/corrupt variant under the final key');
 
     shouldFail = false;
     const r = await t.service.resolve(f, 'thumb');
@@ -86,7 +88,7 @@ test('variant generation: a storage write failure surfaces, releases the slot, a
     };
     await assert.rejects(t.service.resolve(f, 'thumb'), /disk full/);
     assert.equal(t.service.semaphore.active, 0);
-    assert.equal(await t.storage.stat({ kind: 'variant', sha256: f.sha256, name: 'thumb' }), null, 'atomic write failure never leaves a partial variant visible under its final key');
+    assert.equal(await t.storage.stat({ kind: 'variant', sha256: f.sha256, name: 'thumb', version: 'abcdef012345' }), null, 'atomic write failure never leaves a partial variant visible under its final key');
     const r = await t.service.resolve(f, 'thumb');
     assert.ok((await t.storage.stat(r.key))?.size, 'retried successfully once the write stops failing');
   } finally { t.cleanup(); }

@@ -192,6 +192,12 @@ export class MediaApi {
     };
   }
 
+  /** The announced size of a raw body, when the client sent one. @param {FastifyRequest} request */
+  static #contentLength(request) {
+    const n = Number(Cors.header(request, 'Content-Length'));
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  }
+
   /**
    * Raw upload body plus optional `X-File-Name`.
    * @param {FastifyRequest} request
@@ -248,7 +254,7 @@ export class MediaApi {
     const token = (/** @type {FastifyRequest} */ request) => /** @type {{ token: string }} */ (request.params).token;
     app.put('/v1/uploads/:token', { config: { browserHeaders: ['Content-Type', 'X-File-Name'] }, schema: { params: Schemas.tokenParams, querystring: Schemas.ticketUploadQuery } }, async (request, reply) => {
       const q = /** @type {{ name?: string }} */ (request.query);
-      const f = await this.service.uploadWithTicket(token(request), /** @type {NodeJS.ReadableStream} */ (request.raw), { name: q.name ?? MediaApi.#fileName(request) });
+      const f = await this.service.uploadWithTicket(token(request), /** @type {NodeJS.ReadableStream} */ (request.raw), { name: q.name ?? MediaApi.#fileName(request), expectedBytes: MediaApi.#contentLength(request) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });
@@ -342,7 +348,7 @@ export class MediaApi {
     const admin = { preValidation: ApiKeyAuth.require('admin') };
     await api.register(async (uploads) => MediaApi.streamed(uploads).put('/files', { ...write, config: { audit: MediaApi.#audit('atc-media.file.upload', (_r, b) => ({ type: 'file', id: b.file.id }), (_r, b) => ({ name: b?.file?.name, visibility: b?.file?.visibility, tags: b?.file?.tags })) },  schema: { querystring: Schemas.uploadQuery } }, async (request, reply) => {
       const q = /** @type {{ visibility?: 'public'|'private', name?: string, tags?: string }} */ (request.query);
-      const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { ...MediaApi.#owner(request), visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request), tags: Tags.fromCsv(q.tags) });
+      const f = await s.upload(/** @type {NodeJS.ReadableStream} */ (request.raw), { ...MediaApi.#owner(request), visibility: q.visibility, name: q.name ?? MediaApi.#fileName(request), tags: Tags.fromCsv(q.tags), expectedBytes: MediaApi.#contentLength(request) });
       this.counters.uploads += 1;
       reply.header('location', `/v1/files/${f.id}`);
       return reply.code(201).send({ file: this.#view(f) });

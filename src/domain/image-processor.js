@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { MediaError } from './errors.js';
 
@@ -43,15 +44,20 @@ export class ImageProcessor {
 
   /**
    * Re-encode in the same format with orientation applied and all metadata (EXIF, GPS, XMP, ICC
-   * kept) dropped. Also defeats polyglot files: the output is a clean encoder product.
+   * kept) dropped. Also defeats polyglot files: the output is a clean encoder product. Animations
+   * stay animations (all frames together count against `maxPixels`), without an orientation: turning
+   * the strip of frames sharp works on would reorder them. A 16-bit PNG stays 16-bit.
    * @param {string|Buffer} inputPath
    * @param {string} mime
    * @returns {Promise<{ buffer: Buffer, width: number, height: number }>}
    */
   async normalize(inputPath, mime) {
     try {
-      const animated = mime === 'image/gif';
-      let img = this.#open(inputPath, { animated }).rotate().keepIccProfile();
+      const meta = await this.#open(inputPath).metadata();
+      const animated = (mime === 'image/gif' || mime === 'image/webp') && (meta.pages ?? 1) > 1;
+      let img = this.#open(inputPath, { animated }).keepIccProfile();
+      if (!animated) img = img.rotate();
+      if (mime === 'image/png' && meta.depth === 'ushort') img = img.toColourspace((meta.channels ?? 3) < 3 ? 'grey16' : 'rgb16');
       switch (mime) {
         case 'image/jpeg': img = img.jpeg({ quality: 92, mozjpeg: true }); break;
         case 'image/png': img = img.png({ compressionLevel: 9, palette: false }); break;
@@ -66,6 +72,15 @@ export class ImageProcessor {
     } catch (err) {
       throw ImageProcessor.#mapError(err);
     }
+  }
+
+  /**
+   * Short fingerprint of everything that decides what a preset's output looks like. Part of the
+   * cached file's name and of its ETag, so a changed preset or quality is never served from old bytes.
+   * @param {VariantSpec} spec
+   */
+  variantVersion(spec) {
+    return createHash('sha256').update(JSON.stringify([spec.width, spec.height, spec.fit, this.quality])).digest('hex').slice(0, 12);
   }
 
   /**

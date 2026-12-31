@@ -26,10 +26,12 @@ export class VirusScanner {
       const socket = connect({ host: this.host, port: this.port });
       let answer = '';
       let settled = false;
+      /** @type {import('node:fs').ReadStream|null} */ let file = null;
       const done = (/** @type {Error|null} */ err, /** @type {any} */ value) => {
         if (settled) return;
         settled = true;
         socket.destroy();
+        file?.destroy(); // clamd may answer early: an open descriptor would keep the space of the deleted temp file
         if (err) reject(err); else resolve(value);
       };
       socket.setTimeout(this.timeoutMs, () => done(new Error(`clamd did not answer within ${this.timeoutMs}ms`), null));
@@ -44,14 +46,14 @@ export class VirusScanner {
       });
       socket.once('connect', () => {
         socket.write('zINSTREAM\0');
-        const file = createReadStream(path, { highWaterMark: VirusScanner.CHUNK });
-        file.on('data', (chunk) => {
+        const source = file = createReadStream(path, { highWaterMark: VirusScanner.CHUNK });
+        source.on('data', (chunk) => {
           const size = Buffer.alloc(4);
           size.writeUInt32BE(chunk.length);
-          if (!socket.write(Buffer.concat([size, /** @type {Buffer} */ (chunk)]))) { file.pause(); socket.once('drain', () => file.resume()); }
+          if (!socket.write(Buffer.concat([size, /** @type {Buffer} */ (chunk)]))) { source.pause(); socket.once('drain', () => source.resume()); }
         });
-        file.on('end', () => socket.write(Buffer.alloc(4))); // a zero-length chunk ends the stream
-        file.on('error', (err) => done(err, null));
+        source.on('end', () => socket.write(Buffer.alloc(4))); // a zero-length chunk ends the stream
+        source.on('error', (err) => done(err, null));
       });
     });
   }

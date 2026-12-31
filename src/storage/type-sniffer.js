@@ -3,8 +3,8 @@
  * only; the sniffed type decides what is stored and served.
  */
 export class TypeSniffer {
-  /** Bytes needed for a confident decision. */
-  static HEAD_BYTES = 64;
+  /** Bytes needed for a confident decision: an SVG may start with an XML declaration, a DOCTYPE and comments. */
+  static HEAD_BYTES = 1024;
 
   /** @type {Record<string, string>} */
   static EXTENSIONS = {
@@ -39,7 +39,7 @@ export class TypeSniffer {
     if (head.length >= 7 && head.subarray(0, 7).toString('latin1') === 'ATCBK1\n') return 'application/vnd.atc-backup';
     if (TypeSniffer.isOoxmlPackage(head)) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     const text = head.toString('utf8').replace(/^﻿/, '').trimStart();
-    if (/^<\?xml[\s\S]{0,200}?<svg[\s>]/i.test(text) || /^<svg[\s>]/i.test(text)) return 'image/svg+xml';
+    if (/^<\?xml[\s\S]*?<svg[\s>]/i.test(text) || /^<svg[\s>]/i.test(text)) return 'image/svg+xml';
     return null;
   }
 

@@ -79,7 +79,7 @@ function contract(name, makeBackend) {
     try {
       await storage.prepare();
       /** @type {import('../src/storage/storage.js').StorageKey} */
-      const key = { kind: 'variant', sha256: 'a'.repeat(64), name: 'thumb' };
+      const key = { kind: 'variant', sha256: 'a'.repeat(64), name: 'thumb', version: 'abcdef012345' };
       await storage.writeAtomic(key, Buffer.from('first version, quite a bit longer than the second'));
       await storage.writeAtomic(key, Buffer.from('v2'));
       assert.equal((await streamToBuffer(await storage.open(key))).toString(), 'v2', 'fully replaced, no leftover tail from the longer first write');
@@ -109,10 +109,10 @@ function contract(name, makeBackend) {
       await storage.prepare();
       const sha256 = 'c'.repeat(64);
       await storage.writeAtomic({ kind: 'object', sha256 }, Buffer.from('orig'));
-      await storage.writeAtomic({ kind: 'variant', sha256, name: 'thumb' }, Buffer.from('v'));
+      await storage.writeAtomic({ kind: 'variant', sha256, name: 'thumb', version: 'abcdef012345' }, Buffer.from('v'));
       await storage.remove({ kind: 'object', sha256 });
       assert.equal(await storage.exists({ kind: 'object', sha256 }), false);
-      assert.equal(await storage.stat({ kind: 'variant', sha256, name: 'thumb' }), null, 'variant removed along with its object');
+      assert.equal(await storage.stat({ kind: 'variant', sha256, name: 'thumb', version: 'abcdef012345' }), null, 'variant removed along with its object');
     } finally { cleanup(); }
   });
 
@@ -134,7 +134,7 @@ function contract(name, makeBackend) {
       const bad = ['../../etc/passwd', '..', 'a/b', '\0', '', 'g'.repeat(64), 'A'.repeat(64)];
       for (const sha256 of bad) await assert.rejects(storage.exists({ kind: 'object', sha256 }), `sha256 ${JSON.stringify(sha256)} must be rejected`);
       for (const name of ['../evil', 'a/../../b', '', 'Thumb', 'x'.repeat(40)]) {
-        await assert.rejects(storage.exists({ kind: 'variant', sha256: 'd'.repeat(64), name }), `variant name ${JSON.stringify(name)} must be rejected`);
+        await assert.rejects(storage.exists({ kind: 'variant', sha256: 'd'.repeat(64), name, version: 'abcdef012345' }), `variant name ${JSON.stringify(name)} must be rejected`);
       }
     } finally { cleanup(); }
   });
@@ -206,12 +206,12 @@ function contract(name, makeBackend) {
       const sha256 = 'f'.repeat(64);
       const objectKey = { kind: /** @type {const} */ ('object'), sha256 };
       await storage.writeAtomic(objectKey, Buffer.from('original'));
-      await storage.writeAtomic({ kind: 'variant', sha256, name: 'thumb' }, Buffer.from('variant'));
+      await storage.writeAtomic({ kind: 'variant', sha256, name: 'thumb', version: 'abcdef012345' }, Buffer.from('variant'));
 
       const token = randomUUID();
       assert.equal(await storage.detachForDelete(objectKey, token), true, 'there was something to detach');
       assert.equal(await storage.exists(objectKey), false, 'canonical object gone the instant detach returns');
-      assert.equal(await storage.stat({ kind: 'variant', sha256, name: 'thumb' }), null, 'variant fenced along with the object, same call');
+      assert.equal(await storage.stat({ kind: 'variant', sha256, name: 'thumb', version: 'abcdef012345' }), null, 'variant fenced along with the object, same call');
 
       // A concurrent commit for the SAME key, after detach, is completely free — nothing to
       // collide or dedupe against.

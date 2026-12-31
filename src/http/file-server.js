@@ -32,7 +32,7 @@ export class FileServer {
    */
   async send(request, reply, file, target, variant) {
     // Returns the number of body bytes this response carries (0 for 304/416/HEAD, the range for 206), for the download counter.
-    const etag = `"${file.sha256.slice(0, 32)}-${variant}"`;
+    const etag = `"${file.sha256.slice(0, 32)}-${variant}${target.key.kind === 'variant' ? `-${target.key.version}` : ''}"`;
     reply.header('etag', etag);
     reply.header('accept-ranges', 'bytes');
     reply.header('cache-control', file.visibility === 'public' ? FileServer.PUBLIC_CACHE : FileServer.PRIVATE_CACHE);

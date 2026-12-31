@@ -262,3 +262,31 @@ test('free space guard: uploads are refused while the volume has less than MIN_F
     t.cleanup();
   }
 });
+
+test('a changed preset or quality: the image is made again, the old version is removed and the ETag differs', async () => {
+  const t = await testMediaService();
+  try {
+    const f = await t.service.upload(streamOf(await testImage()), { apiKeyId: 'test' });
+    const before = await t.service.resolve(f, 'thumb');
+    t.service.variants.set('thumb', { name: 'thumb', width: 64, height: 64, fit: 'cover' });
+    const after = await t.service.resolve(f, 'thumb');
+    assert.notDeepEqual(after.key, before.key);
+    assert.equal((await t.service.images.inspect(/** @type {string} */ (await t.storage.localPath(after.key)))).width, 64);
+    assert.equal(await t.storage.stat(before.key), null, 'the old version is gone');
+    await t.service.resolve(f, 'small');
+    assert.ok(await t.storage.stat(after.key), 'another preset is left alone');
+    t.service.images.quality = 40;
+    assert.notDeepEqual((await t.service.resolve(f, 'thumb')).key, after.key);
+  } finally { t.cleanup(); }
+});
+
+test('the unfiltered admin list is read from an index without sorting', async () => {
+  const t = await testMediaService();
+  try {
+    t.files.list({ limit: 10 });
+    const [sql] = [...t.files.listCache.keys()];
+    const plan = t.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(1, 1, 'x', 10).map((/** @type {any} */ r) => r.detail).join('\n');
+    assert.match(plan, /files_live/);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+  } finally { t.cleanup(); }
+});

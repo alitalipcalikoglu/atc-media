@@ -29,7 +29,8 @@ import { TicketStore } from '../store/ticket-store.js';
  * @property {number} [maxBytes]          Tighter than the service limit (tickets).
  * @property {string[]} [allowedTypes]    Subset of the service list (tickets).
  * @property {string[]} [tags]            Already normalised (`Tags.normalize`).
- * @property {number} [expectedBytes]     Size of the stream when it is known beforehand (an assembled session), for the free space check.
+ * @property {number} [expectedBytes]     Size of the stream when it is known beforehand (`Content-Length`, an assembled session): its room is held before the first byte.
+ * @property {boolean} [staged]           The bytes come from the owner's own chunks, which count against the quota already.
  * @property {(fileId: string) => void} [onCreate]  Runs in the transaction that creates the file.
  */
 /** @typedef {OwnerRef & UploadFields} UploadOptions */
@@ -75,6 +76,9 @@ export class MediaService {
    * second retry would only ever re-prove the same fact.
    */
   static SELF_HEAL_ATTEMPTS = 1;
+
+  /** Bytes an upload of unknown size reserves on the disk at a time, and streams before its owner's files are summed again. */
+  static ADMIT_STEP = 1024 * 1024;
   /** A chunked session may not need more chunks than this (the status answer lists every received index). */
   static MAX_CHUNKS = 10_000;
   static DEFAULT_MAX_CHUNK_BYTES = 8 * 1024 * 1024;
@@ -116,6 +120,9 @@ export class MediaService {
     /** Files about to be recorded, and chunks being received: both count against the owner's quota before the database knows them. */
     this.committing = new QuotaReservations();
     this.receiving = new QuotaReservations();
+    /** Direct uploads that are still streaming: what they have claimed of the quota, and what they have yet to write to the disk. */
+    this.incoming = new QuotaReservations();
+    this.unwritten = new QuotaReservations();
     /** Infected uploads on their way into the quarantine. */
     this.quarantining = new QuotaReservations();
   }
@@ -160,11 +167,11 @@ export class MediaService {
     return { tickets };
   }
 
-  /** Refuse to write `bytes` more when the volume would have less than MIN_FREE_BYTES left. @param {number} [bytes] */
-  async #assertFreeSpace(bytes = 0) {
+  /** Refuse when the volume would have less than MIN_FREE_BYTES left once every running upload has written what it announced (`unwritten`). */
+  async #assertFreeSpace() {
     if (!this.options.minFreeBytes) return;
     const free = await this.storage.freeBytes();
-    if (free !== null && free - bytes < this.options.minFreeBytes) throw new MediaError('STORAGE_FULL', 'the storage volume is nearly full; uploads are refused', { freeBytes: free });
+    if (free !== null && free - this.unwritten.total < this.options.minFreeBytes) throw new MediaError('STORAGE_FULL', 'the storage volume is nearly full; uploads are refused', { freeBytes: free });
   }
 
   /**
@@ -204,9 +211,46 @@ export class MediaService {
   #holdChunkQuota(owner, size, replaces) {
     const quota = this.quotaFor(owner.apiKeyId);
     if (quota === null) return () => {};
-    const used = this.#countedBytes(owner, quota) + this.committing.held(owner) + this.tickets.stagedBytes(owner) + this.receiving.held(owner);
+    const used = this.#countedBytes(owner, quota) + this.committing.held(owner) + this.incoming.held(owner) + this.tickets.stagedBytes(owner) + this.receiving.held(owner);
     if (used - replaces + size > quota) throw new MediaError('QUOTA_EXCEEDED', `this chunk would exceed the storage quota of ${quota} bytes (stored files plus chunks of open sessions)`, { quotaBytes: quota, usedBytes: used });
     return this.receiving.take(owner, size);
+  }
+
+  /**
+   * Room for one upload while it streams. `admit(size)` claims the owner's quota and the disk for a
+   * total of `size` bytes, counting every other upload that is still running, and throws when one of
+   * them does not have it: uploads have no time limit, so what they hold in `tmp/` has to be bounded
+   * while they run and not only when they are recorded.
+   * @param {OwnerRef} owner @param {boolean} staged
+   */
+  #admission(owner, staged) {
+    const quota = this.quotaFor(owner.apiKeyId);
+    let claimed = 0;
+    let reserved = 0;
+    let counted = 0;
+    let countedAt = -1;
+    let releaseQuota = () => {};
+    let releaseDisk = () => {};
+    return {
+      admit: async (/** @type {number} */ size) => {
+        if (quota !== null && size > claimed) {
+          // Summing the owner's files for every piece would be slow; `incoming` is exact in between.
+          if (countedAt < 0 || size - countedAt >= MediaService.ADMIT_STEP) { counted = this.#countedBytes(owner, quota); countedAt = size; }
+          const used = counted + this.committing.held(owner) + (staged ? 0 : this.incoming.held(owner) - claimed);
+          if (used + size > quota) throw new MediaError('QUOTA_EXCEEDED', `this upload would exceed the storage quota of ${quota} bytes`, { quotaBytes: quota, usedBytes: used });
+          if (!staged) { releaseQuota(); releaseQuota = this.incoming.take(owner, size); }
+          claimed = size;
+        }
+        if (!this.options.minFreeBytes) return;
+        const more = size > reserved;
+        if (more) reserved = reserved === 0 ? size : size + MediaService.ADMIT_STEP;
+        releaseDisk();
+        releaseDisk = this.unwritten.take(owner, reserved - (more ? 0 : size));
+        if (more) await this.#assertFreeSpace();
+      },
+      written: () => releaseDisk(),
+      release: () => { releaseDisk(); releaseQuota(); },
+    };
   }
 
   /**
@@ -220,20 +264,19 @@ export class MediaService {
     /** @type {OwnerRef} */
     const owner = { apiKeyId: o.apiKeyId, endUserId: o.endUserId ?? null };
     const limit = this.limitFor(o.apiKeyId);
-    const quota = this.quotaFor(o.apiKeyId);
-    const used = quota === null ? 0 : this.#countedBytes(owner, quota);
-    if (quota !== null && used >= quota) throw new MediaError('QUOTA_EXCEEDED', `storage quota of ${quota} bytes is used up`, { quotaBytes: quota, usedBytes: used });
-    await this.#assertFreeSpace(o.expectedBytes);
-    // The upload may not push its owner over the quota: the limit for this stream is the smaller of its normal limit and what is left.
-    const maxBytes = Math.min(o.maxBytes ?? limit, limit, quota === null ? Infinity : quota - used);
+    const maxBytes = Math.min(o.maxBytes ?? limit, limit);
     const allowed = o.allowedTypes ? o.allowedTypes.filter((t) => this.options.allowedTypes.includes(t)) : this.options.allowedTypes;
+    const room = this.#admission(owner, o.staged ?? false);
     let received;
     try {
-      received = await this.storage.writeTemp(stream, { maxBytes });
+      // An announced size over the limit is left to the stream, which answers TOO_LARGE.
+      await room.admit(Math.max(1, Math.min(o.expectedBytes ?? 0, maxBytes)));
+      received = await this.storage.writeTemp(stream, { maxBytes, admit: room.admit });
+      room.written();
     } catch (err) {
+      room.release();
       if (err instanceof DamagedChunkError) throw err; // completeUpload names the chunk to send again
       if (err instanceof UploadError) {
-        if (err.code === 'TOO_LARGE' && quota !== null && maxBytes < Math.min(o.maxBytes ?? limit, limit)) throw new MediaError('QUOTA_EXCEEDED', `this upload would exceed the storage quota of ${quota} bytes`, { quotaBytes: quota, usedBytes: used });
         throw new MediaError(/** @type {'TOO_LARGE'|'EMPTY'|'STREAM_ERROR'} */ (err.code), err.message, { maxBytes });
       }
       throw err;
@@ -300,6 +343,7 @@ export class MediaService {
       // The size is final only now (normalising may have changed it), and other uploads of this owner may
       // have finished meanwhile. Checked before the object exists, so a refusal leaves nothing to clean up.
       release = this.#holdQuota(owner, size);
+      room.release(); // `committing` counts them now
       const stored = await this.storage.commit(tempKey, key);
       const record = this.files.createFile({
         ...owner,
@@ -333,6 +377,7 @@ export class MediaService {
     } catch (err) {
       release();
       await this.storage.discard(tempKey);
+      room.release();
       throw err;
     }
   }
@@ -448,8 +493,9 @@ export class MediaService {
     const hash = TicketStore.hash(token);
     const stored = this.tickets.chunks(hash).find((c) => c.idx === index);
     const release = this.#holdChunkQuota(Owner.of(s), expected, stored?.size ?? 0);
+    const releaseDisk = this.unwritten.take(Owner.of(s), expected);
     try {
-      await this.#assertFreeSpace(expected);
+      await this.#assertFreeSpace();
       const written = await this.storage.writeChunk(hash, index, stream, { size: expected, sha256: o.sha256?.toLowerCase() });
       if (!this.tickets.open(hash)) { // aborted or completed while the chunk was on its way: do not leave files nobody would remove
         await this.storage.discardChunks(hash);
@@ -467,6 +513,7 @@ export class MediaService {
       throw err;
     } finally {
       release();
+      releaseDisk();
     }
     return this.uploadStatus(token);
   }
@@ -501,6 +548,7 @@ export class MediaService {
         name: o.name ?? ticket.name,
         tags: ticket.tags ? JSON.parse(ticket.tags) : [],
         expectedBytes: s.total_bytes,
+        staged: true,
         onCreate: (fileId) => this.tickets.complete(token, fileId),
       });
     } catch (err) {
@@ -531,7 +579,7 @@ export class MediaService {
    * Upload against a ticket. The ticket is released if the upload fails so the client can retry.
    * @param {string} token
    * @param {NodeJS.ReadableStream} stream
-   * @param {{ name?: string|null }} [o]
+   * @param {{ name?: string|null, expectedBytes?: number }} [o]
    * @returns {Promise<FileRecord>}
    */
   async uploadWithTicket(token, stream, o = {}) {
@@ -549,6 +597,7 @@ export class MediaService {
         allowedTypes: ticket.allowed_types ? JSON.parse(ticket.allowed_types) : undefined,
         name: o.name ?? ticket.name,
         tags: ticket.tags ? JSON.parse(ticket.tags) : [],
+        expectedBytes: o.expectedBytes,
         onCreate: (fileId) => this.tickets.complete(token, fileId),
       });
       return record;
@@ -691,7 +740,7 @@ export class MediaService {
     if (!spec) throw new MediaError('UNKNOWN_VARIANT', `unknown variant "${variant}"`);
     if (!TypeSniffer.isRasterImage(f.mime)) throw new MediaError('NOT_AN_IMAGE', 'variants exist for images only');
     /** @type {StorageKey} */
-    const key = { kind: 'variant', sha256: f.sha256, name: variant };
+    const key = { kind: 'variant', sha256: f.sha256, name: variant, version: this.images.variantVersion(spec) };
     let st = await this.storage.stat(key);
     if (!st) {
       await MediaService.#abortable(this.#generate(f, spec, key), signal);
@@ -707,7 +756,7 @@ export class MediaService {
    * @param {import('../storage/storage.js').VariantKey} key
    */
   #generate(f, spec, key) {
-    const cacheKey = `${key.sha256}:${key.name}`;
+    const cacheKey = `${key.sha256}:${key.name}:${key.version}`;
     let p = this.inflight.get(cacheKey);
     if (p) return p; // Layer 1 (dedupe): share the one generation already in flight; no semaphore wait at all.
     p = (async () => {
@@ -725,6 +774,7 @@ export class MediaService {
         const input = await this.#readInput({ kind: 'object', sha256: f.sha256 });
         const buffer = await this.images.variant(input, spec);
         await this.storage.writeAtomic(key, buffer);
+        await this.storage.discardOtherVersions(key).catch((err) => this.log.warn({ err, sha256: f.sha256 }, 'failed to remove the old version of a variant'));
         this.log.info({ sha256: f.sha256, variant: spec.name, bytes: buffer.length, durationMs: Date.now() - started }, 'variant generated');
       } finally {
         release();

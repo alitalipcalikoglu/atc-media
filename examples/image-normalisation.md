@@ -16,7 +16,7 @@ curl -s -X PUT "$MEDIA/v1/files?visibility=public" -H "Authorization: Bearer $KE
 - **Clean encoder output**: a file that was both a valid JPEG and a valid HTML/ZIP (polyglot) is just a JPEG afterwards.
 - `sha256` and `size` refer to the stored bytes, not the uploaded ones.
 
-Formats: JPEG → JPEG (mozjpeg, quality 92), PNG → PNG (lossless), WebP → WebP (quality 92), GIF → GIF (animation kept), AVIF → AVIF. PDFs are stored as received.
+Formats: JPEG → JPEG (mozjpeg, quality 92), PNG → PNG (lossless, 16-bit stays 16-bit), WebP → WebP (quality 92, animation kept), GIF → GIF (animation kept), AVIF → AVIF. An EXIF orientation of an animation is dropped, not applied; variants of an animation are still images of its first frame. PDFs are stored as received.
 
 Set `STRIP_IMAGE_METADATA=false` to keep originals byte-for-byte (variants still strip metadata).
 
@@ -25,7 +25,7 @@ Set `STRIP_IMAGE_METADATA=false` to keep originals byte-for-byte (variants still
 | Setting | Default | Failure |
 |---|---|---|
 | `MAX_UPLOAD_BYTES` | 25 MB | `413 TOO_LARGE`, connection closed while streaming |
-| `MAX_IMAGE_PIXELS` | 50 000 000 (e.g. 7071×7071) | `422 INVALID_IMAGE` "image exceeds the pixel limit", checked before decoding |
+| `MAX_IMAGE_PIXELS` | 50 000 000 (e.g. 7071×7071) | `422 INVALID_IMAGE` "image exceeds the pixel limit", checked before decoding; all frames of an animation count together |
 
 A 200 KB PNG that decodes to 20 000×20 000 pixels (a decompression bomb) is refused without allocating the pixels.
 

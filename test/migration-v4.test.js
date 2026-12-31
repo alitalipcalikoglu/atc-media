@@ -17,7 +17,7 @@ test('migration 4: the search column, tags, chunk and outbox tables and their in
   v3.close();
 
   const fresh = new Database(':memory:');
-  assert.equal(fresh.schemaVersion, 8);
+  assert.equal(fresh.schemaVersion, 9);
   const columns = (/** @type {string} */ table) => /** @type {{ name: string }[]} */ (fresh.prepare(`PRAGMA table_info(${table})`).all()).map((c) => c.name);
   assert.ok(columns('files').includes('name_norm'));
   assert.deepEqual(columns('upload_tickets').slice(-4), ['total_bytes', 'chunk_size', 'tags', 'end_user_id']);
@@ -39,7 +39,7 @@ test('migration 4 on a populated v3 database: name_norm is the lower-cased name 
     v3.prepare("INSERT INTO files (id, api_key_id, blob_sha256, name, visibility, created_at) VALUES ('fil_000001aaaaaaaaaaaaaaaa', 'k', ?, 'Hero Banner.png', 'public', 1)").run('a'.repeat(64));
     v3.close();
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 8);
+    assert.equal(db.schemaVersion, 9);
     assert.equal(/** @type {any} */ (db.prepare("SELECT name_norm FROM files WHERE id = 'fil_000001aaaaaaaaaaaaaaaa'").get()).name_norm, 'hero banner.png');
     const files = new FileStore(db);
     assert.deepEqual(files.list({ apiKeyId: 'k', limit: 10, q: 'BANNER' }).map((f) => [f.id, JSON.parse(f.tags_json)]), [['fil_000001aaaaaaaaaaaaaaaa', []]]);

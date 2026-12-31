@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import fs, { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import fs, { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { mock, test } from 'node:test';
 import { MediaError } from '../src/domain/errors.js';
 import { TicketStore } from '../src/store/ticket-store.js';
@@ -179,5 +179,45 @@ test('a chunk still on its way when its session is aborted or completed leaves n
       assert.equal(filesIn(join(t.dir, 'uploads')), 0, end);
       assert.equal(t.tickets.stagedBytes({ apiKeyId: 'test' }), 0);
     }
+  } finally { t.cleanup(); }
+});
+
+/** @param {string} dir */
+const tmpBytes = (dir) => readdirSync(join(dir, 'tmp')).reduce((sum, n) => sum + statSync(join(dir, 'tmp', n)).size, 0);
+const settle = () => new Promise((r) => setTimeout(r, 50));
+
+test('uploads that stay open share the quota: their temporary files together never pass it, and a finished one frees its room', async () => {
+  const t = await testMediaService({ DEFAULT_QUOTA_BYTES: '100000', ALLOWED_TYPES: 'text/csv' });
+  try {
+    const open = Array.from({ length: 20 }, () => new PassThrough());
+    const results = open.map((s) => outcome(t.service.upload(s, { apiKeyId: 'test', name: 'x.csv' })));
+    for (let round = 0; round < 9; round++) { for (const s of open) if (!s.destroyed) s.write(`${'a'.repeat(9_999)}\n`); await settle(); }
+    assert.ok(tmpBytes(t.dir) <= 100_000, `${tmpBytes(t.dir)} bytes`);
+    assert.equal(await outcome(t.service.upload(streamOf(Buffer.alloc(100_000, 'b')), { apiKeyId: 'test', name: 'y.csv' })), 'QUOTA_EXCEEDED');
+    assert.equal(await outcome(t.service.upload(streamOf(Buffer.alloc(90_000, 'b')), { apiKeyId: 'other', name: 'y.csv' })), 'ok', 'another owner has its own');
+    for (const s of open) if (!s.destroyed) s.end();
+    const done = await Promise.all(results);
+    assert.ok(done.includes('ok') && done.includes('QUOTA_EXCEEDED'), done.join());
+    assert.ok(t.files.usedBytes({ apiKeyId: 'test' }) <= 100_000);
+    assert.equal(tmpBytes(t.dir), 0);
+    assert.deepEqual([t.service.incoming.total, t.service.unwritten.total, t.service.committing.total], [0, 0, 0], 'nothing stays held');
+  } finally { t.cleanup(); }
+});
+
+test('free space: running uploads count with what they announced, or with what they are about to write', async () => {
+  const t = await testMediaService({ MIN_FREE_BYTES: '1000000', ALLOWED_TYPES: 'text/csv', MAX_UPLOAD_BYTES: '10000000' });
+  try {
+    const free = 1_000_000 + 3 * 1024 * 1024;
+    t.storage.freeBytes = async () => free - tmpBytes(t.dir);
+    const first = new PassThrough();
+    const running = outcome(t.service.upload(first, { apiKeyId: 'test', name: 'x.csv', expectedBytes: 2 * 1024 * 1024 }));
+    await settle();
+    const csv = (/** @type {number} */ n) => Buffer.alloc(n, 'a');
+    assert.equal(await outcome(t.service.upload(streamOf(csv(10)), { apiKeyId: 'other', name: 'y.csv', expectedBytes: 2 * 1024 * 1024 })), 'STORAGE_FULL');
+    assert.equal(await outcome(t.service.upload(streamOf(csv(1.5 * 1024 * 1024)), { apiKeyId: 'other', name: 'y.csv' })), 'STORAGE_FULL', 'refused while it streams when no size was announced');
+    first.end(csv(2 * 1024 * 1024));
+    assert.equal(await running, 'ok');
+    assert.equal(await outcome(t.service.upload(streamOf(csv(1024)), { apiKeyId: 'other', name: 'y.csv', expectedBytes: 1024 })), 'ok');
+    assert.equal(t.service.unwritten.total, 0);
   } finally { t.cleanup(); }
 });

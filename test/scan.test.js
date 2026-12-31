@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import fs, { existsSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, mock, test } from 'node:test';
 import { MediaApi } from '../src/http/media-api.js';
 import { VirusScanner } from '../src/storage/virus-scanner.js';
-import { API_KEY, OTHER_KEY, silentLog, testConfig, testImage, testMediaService } from './helpers.js';
+import { API_KEY, OTHER_KEY, silentLog, tempDir, testConfig, testImage, testMediaService } from './helpers.js';
 
 const EICAR = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
 
@@ -152,4 +153,22 @@ test('clamd refusing the stream for its size is 413 SCAN_SIZE_LIMIT, not an outa
     assert.match(res.json().error.message, /StreamMaxLength/);
     assert.equal(t.files.list({ apiKeyId: 'other', limit: 50 }).some((f) => f.name === 'big.csv'), false);
   } finally { clamd.sizeLimit = false; }
+});
+
+test('a clamd that answers before it has read the file does not leave the file open', async () => {
+  const early = createServer((socket) => { socket.on('error', () => {}); socket.once('data', () => socket.end('INSTREAM size limit exceeded. ERROR\0')); });
+  await new Promise((r) => early.listen(0, '127.0.0.1', () => r(null)));
+  const { dir, cleanup } = tempDir();
+  try {
+    const path = join(dir, 'big.bin');
+    writeFileSync(path, Buffer.alloc(32 * 1024 * 1024));
+    const scanner = new VirusScanner({ host: '127.0.0.1', port: /** @type {import('node:net').AddressInfo} */ (early.address()).port, timeoutMs: 2000 });
+    /** @type {import('node:fs').ReadStream[]} */ const streams = [];
+    const create = fs.createReadStream;
+    const spy = mock.method(fs, 'createReadStream', (/** @type {any[]} */ ...a) => { const s = /** @type {any} */ (create)(...a); streams.push(s); return s; });
+    syncBuiltinESMExports();
+    try { for (let i = 0; i < 5; i++) await assert.rejects(scanner.scan(path)); } finally { spy.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(streams.length, 5);
+    assert.ok(streams.every((s) => s.destroyed));
+  } finally { cleanup(); early.close(); }
 });

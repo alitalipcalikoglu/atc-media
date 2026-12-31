@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { link, lstat, mkdir, open, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ChunkRejectedError, DamagedChunkError, Storage, UploadError } from './storage.js';
 import { TypeSniffer } from './type-sniffer.js';
@@ -17,6 +17,7 @@ export { UploadError };
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const VARIANT_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const VARIANT_VERSION_RE = /^[0-9a-f]{12}$/;
 const TEMP_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** A trash entry's own filename shape — kept beside {@link TOKEN_RE} so the two patterns can't drift. */
@@ -31,7 +32,7 @@ const TRASH_ENTRY_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
  *
  *   <dataDir>/tmp/<uuid>                incoming uploads and scratch content
  *   <dataDir>/objects/ab/cd/<sha256>    immutable originals
- *   <dataDir>/variants/<sha256>/<name>.webp   derived images
+ *   <dataDir>/variants/<sha256>/<name>.<version>.webp   derived images
  *   <dataDir>/uploads/<token sha256>/<index>  chunks of a resumable upload, until it completes or expires
  *
  * Every key field (`sha256`, variant `name`, temp `id`) is validated against a strict allowlist
@@ -80,10 +81,10 @@ export class LocalStorage extends Storage {
 
   /**
    * @param {NodeJS.ReadableStream} source
-   * @param {{ maxBytes: number }} o
+   * @param {{ maxBytes: number, admit?: (size: number) => Promise<void>|void }} o
    * @returns {Promise<Received>}
    */
-  async writeTemp(source, { maxBytes }) {
+  async writeTemp(source, { maxBytes, admit }) {
     const key = this.tempKey();
     const tmpPath = this.#path(key);
     const hash = createHash('sha256');
@@ -91,10 +92,15 @@ export class LocalStorage extends Storage {
     /** @type {Buffer[]} */
     const headChunks = [];
     let headSize = 0;
+    /** @type {unknown} */ let refused = null;
     const meter = new Transform({
-      transform(chunk, _enc, cb) {
+      async transform(chunk, _enc, cb) {
         size += chunk.length;
         if (size > maxBytes) return cb(new UploadError('TOO_LARGE', `upload exceeds ${maxBytes} bytes`));
+        try { await admit?.(size); } catch (err) {
+          refused = err;
+          return cb(/** @type {Error} */ (err));
+        }
         hash.update(chunk);
         if (headSize < TypeSniffer.HEAD_BYTES) {
           headChunks.push(chunk);
@@ -107,7 +113,7 @@ export class LocalStorage extends Storage {
       await pipeline(source, meter, createWriteStream(tmpPath, { flags: 'wx', mode: 0o600, flush: true }));
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
-      if (err instanceof UploadError) throw err;
+      if (err instanceof UploadError || (refused !== null && err === refused)) throw err;
       throw new UploadError('STREAM_ERROR', `upload interrupted: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (size === 0) {
@@ -206,6 +212,15 @@ export class LocalStorage extends Storage {
    */
   async localPath(key) {
     return this.#path(key);
+  }
+
+  /** @param {import('./storage.js').VariantKey} key */
+  async discardOtherVersions(key) {
+    const keep = basename(this.#path(key));
+    const dir = this.#variantDir(key.sha256);
+    // `thumb.webp` is the name without a version that releases before 1.51 wrote.
+    const others = (await readdir(dir)).filter((n) => n !== keep && n.startsWith(`${key.name}.`) && n.endsWith('.webp'));
+    await Promise.all(others.map((n) => rm(join(dir, n), { force: true })));
   }
 
   /** Remove an object and every derived variant, or a single variant. @param {StorageKey} key */
@@ -436,7 +451,8 @@ export class LocalStorage extends Storage {
     if (!SHA256_RE.test(key.sha256)) throw new Error('invalid sha256');
     if (key.kind === 'object') return join(this.dataDir, 'objects', key.sha256.slice(0, 2), key.sha256.slice(2, 4), key.sha256);
     if (!VARIANT_NAME_RE.test(key.name)) throw new Error('invalid variant name');
-    return join(this.#variantDir(key.sha256), `${key.name}.webp`);
+    if (!VARIANT_VERSION_RE.test(key.version)) throw new Error('invalid variant version');
+    return join(this.#variantDir(key.sha256), `${key.name}.${key.version}.webp`);
   }
 
   /** @param {string} sha256 */

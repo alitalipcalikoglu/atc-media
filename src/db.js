@@ -149,5 +149,12 @@ export class Database extends CoreDatabase {
     ALTER TABLE outbox ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
     UPDATE outbox SET event_id = CAST(seq AS TEXT);
     `,
+    // 9: v1.51. The unfiltered admin list sorted the whole table. files_deleted covers the trash only:
+    // with the live rows in it, the planner prefers it for `deleted_at IS NULL` and sorts them all.
+    `
+    DROP INDEX files_deleted;
+    CREATE INDEX files_deleted ON files (deleted_at) WHERE deleted_at IS NOT NULL;
+    CREATE INDEX files_live ON files (created_at DESC, id DESC) WHERE deleted_at IS NULL;
+    `,
   ];
 }

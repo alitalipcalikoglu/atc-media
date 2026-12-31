@@ -1,6 +1,6 @@
 /**
  * @typedef {{ kind: 'object', sha256: string }} ObjectKey    An original, content-addressed upload.
- * @typedef {{ kind: 'variant', sha256: string, name: string }} VariantKey  A derived image, named by preset.
+ * @typedef {{ kind: 'variant', sha256: string, name: string, version: string }} VariantKey  A derived image, named by preset; `version` fingerprints the preset's settings.
  * @typedef {{ kind: 'temp', id: string }} TempKey    Scratch space for an upload in progress; never readable as a finished object.
  * @typedef {ObjectKey|VariantKey} StorageKey   Permanent, content-addressed identity. Opaque to callers: never a filesystem path, never assumed to have any particular shape beyond its own fields.
  */
@@ -96,9 +96,10 @@ export class Storage {
    * Stream an upload into a new temp entry while hashing, counting and capturing the head bytes
    * for type sniffing. Rejects with {@link UploadError} and leaves nothing behind when the limit
    * is exceeded, the stream is empty, or it fails partway. The content is durable (flushed to the
-   * device) when this resolves.
+   * device) when this resolves. `admit` is awaited with the total size before each piece is written;
+   * what it throws ends the upload the same way and is passed on as it is.
    * @param {NodeJS.ReadableStream} source
-   * @param {{ maxBytes: number }} o
+   * @param {{ maxBytes: number, admit?: (size: number) => Promise<void>|void }} o
    * @returns {Promise<Received>}
    */
   async writeTemp(source, o) {
@@ -130,6 +131,15 @@ export class Storage {
    */
   async writeAtomic(key, data) {
     throw new Error('Storage.writeAtomic must be overridden');
+  }
+
+  /**
+   * Remove the versions of a variant other than `key`'s: a changed preset leaves them behind.
+   * @param {VariantKey} key
+   * @returns {Promise<void>}
+   */
+  async discardOtherVersions(key) {
+    throw new Error('Storage.discardOtherVersions must be overridden');
   }
 
   /** Free bytes on the volume that holds the data, or null when the backend cannot tell. @returns {Promise<number|null>} */

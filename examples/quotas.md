@@ -18,7 +18,7 @@ For a key with the `enduser` flag the number is the quota of **each user**, and 
 
 ## What happens at the limit
 
-An upload that would take the key over its quota is refused (nothing is kept) with `507`, usually while it streams. Of several uploads running at the same time only those that fit together are stored:
+An upload that would take the key over its quota is refused (nothing is kept) with `507`, before the first byte when the request has a `Content-Length`, else while it streams. Uploads running at the same time share the quota from their first byte: one that does not fit next to the others is refused, also when one of them fails later. Retry it then:
 
 ```json
 { "error": { "code": "QUOTA_EXCEEDED", "message": "this upload would exceed the storage quota of 5368709120 bytes", "details": { "quotaBytes": 5368709120, "usedBytes": 5368000000 } } }
@@ -26,7 +26,7 @@ An upload that would take the key over its quota is refused (nothing is kept) wi
 
 Bringing a file back from the trash (`POST /v1/files/:id/restore`) is checked the same way, against the quota of the key that owns it.
 
-`STORAGE_FULL` (also `507`) means the volume itself has less than `MIN_FREE_BYTES` free, or would have after this chunk or after assembling this session (which needs the file's size a second time until its chunks are removed). A plain upload ticket is checked when the browser uploads, not when it is issued; a chunked session when it is opened, on every chunk and on `complete`.
+`STORAGE_FULL` (also `507`) means the volume itself has less than `MIN_FREE_BYTES` free, or would have once every running upload has written what it announced, after this chunk or after assembling this session (which needs the file's size a second time until its chunks are removed). A plain upload ticket is checked when the browser uploads, not when it is issued; a chunked session when it is opened, on every chunk and on `complete`.
 
 ## Reading usage
 

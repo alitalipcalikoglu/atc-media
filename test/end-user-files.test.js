@@ -298,22 +298,28 @@ test('infected uploads of an end user are kept under their name and count like t
   } finally { await inst.close(); w.cleanup(); }
 });
 
-test('infected uploads sent at once stay within the same bound: what does not fit is refused as malware and not kept', async () => {
-  // Every scan waits for the others, so all uploads passed the first quota check before one is quarantined.
+test('infected uploads sent at once stay within the same bound, and one that lost its room during the scan is refused as malware and not kept', async () => {
+  const ana = { apiKeyId: 'gw', endUserId: 'usr_ana' };
+  // The three uploads that fit into the quota together are scanned at the same time.
   let waiting = 0;
   /** @type {() => void} */ let open = () => {};
-  const all = new Promise((/** @type {(v?: any) => void} */ r) => { open = r; });
-  const scanner = { scan: async () => { if (++waiting === 5) open(); await all; return { clean: false, signature: 'Test' }; } };
+  const both = new Promise((/** @type {(v?: any) => void} */ r) => { open = r; });
+  let scan = async () => { if (++waiting === 3) open(); await both; };
+  const scanner = { scan: async () => { await scan(); return { clean: false, signature: 'Test' }; } };
   const w = await testMediaService({ MEDIA_API_KEYS: KEYS, KEY_QUOTA_BYTES: `gw:${QUOTA}`, ALLOWED_TYPES: 'text/csv' }, { scanner });
   const inst = await new MediaApi({ config: w.config, service: w.service, db: w.db, files: w.files, tickets: w.tickets, logger: silentLog, version: '0.0.0' }).build();
   try {
-    const answers = await Promise.all([0, 1, 2, 3, 4].map((i) => inst.inject({ method: 'PUT', url: '/v1/files?name=v.csv', headers: { authorization: `Bearer ${API_KEY}`, 'x-user-id': 'usr_ana' }, payload: `a,b\n${String(i).repeat(1995)}\n` })));
-    const errors = answers.map((r) => r.json().error);
-    assert.deepEqual(errors.map((e) => e.code), Array(5).fill('INFECTED'));
-    const kept = Math.floor((2 * QUOTA) / 2000);
-    assert.equal(errors.filter((e) => e.details.quarantineId).length, kept);
-    const items = (await inst.inject({ url: '/v1/quarantine', headers: { authorization: `Bearer ${ADMIN_KEY}` } })).json().items;
-    assert.equal(items.length, kept, 'the bytes kept are twice the quota at most');
+    const put = async (/** @type {number} */ i) => (await inst.inject({ method: 'PUT', url: '/v1/files?name=v.csv', headers: { authorization: `Bearer ${API_KEY}`, 'x-user-id': 'usr_ana' }, payload: `a,b\n${String(i).repeat(995)}\n` })).json().error;
+    const errors = await Promise.all([0, 1, 2, 3, 4].map(put));
+    assert.deepEqual(errors.map((e) => e.code).sort(), ['INFECTED', 'INFECTED', 'INFECTED', 'QUOTA_EXCEEDED', 'QUOTA_EXCEEDED']);
+    assert.equal(w.files.retainedBytes(ana), 3000);
+    scan = async () => {
+      const f = w.files.createFile({ apiKeyId: 'gw', blob: { sha256: 'c'.repeat(64), size: QUOTA - 500, mime: 'text/csv', width: null, height: null }, name: 'moved.csv', visibility: 'private' });
+      w.service.assign(f.id, { endUserId: 'usr_ana' });
+    };
+    const late = await put(5);
+    assert.deepEqual([late.code, late.details.quarantineId], ['INFECTED', undefined]);
+    assert.equal(w.files.retainedBytes(ana), 3000, 'not kept');
   } finally { await inst.close(); w.cleanup(); }
 });
 

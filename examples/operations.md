@@ -47,10 +47,10 @@ DATA_DIR/
   tmp/                   in-flight uploads (wiped on start)
   uploads/<token hash>/  chunks of resumable sessions (kept across restarts, removed on complete, abort or expiry)
   objects/ab/cd/<sha256> originals
-  variants/<sha256>/     thumb.webp, medium.webp, …
+  variants/<sha256>/     thumb.<version>.webp, medium.<version>.webp, …
 ```
 
-Variants can be deleted at any time; they are regenerated on demand. Objects must not be touched by hand.
+Variants can be deleted at any time; they are regenerated on demand. `<version>` is a fingerprint of the preset and `VARIANT_QUALITY`: after a change of either, every image is made again when it is next requested and its old version is removed. The ETag changes with it, but URLs do not, so browsers and CDNs that hold a public variant may keep it for its `max-age` of a year; use a new preset name when they must switch at once. Objects must not be touched by hand.
 
 ## Process manager
 

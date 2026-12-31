@@ -34,14 +34,14 @@ export class Cors {
   }
 
   /**
-   * A request header, as the handlers read it.
+   * A request header, as the handlers read it. `Content-Length` needs no declaration: the browser sets it itself.
    * @param {import('fastify').FastifyRequest} request
    * @param {string} name As declared, e.g. `X-File-Name`.
    * @returns {string|undefined}
    */
   static header(request, name) {
     const declared = request.routeOptions.config.browserHeaders;
-    if (declared && !declared.includes(name)) throw new Error(`${request.routeOptions.url} reads ${name} without declaring it in config.browserHeaders`);
+    if (declared && name !== 'Content-Length' && !declared.includes(name)) throw new Error(`${request.routeOptions.url} reads ${name} without declaring it in config.browserHeaders`);
     const value = request.headers[name.toLowerCase()];
     return Array.isArray(value) ? value.join(', ') : value;
   }

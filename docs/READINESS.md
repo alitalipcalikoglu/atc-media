@@ -27,7 +27,7 @@ migrations by `user_version` (v1 base schema, v2 the Stage 8.1 purge token on `b
 their indexes, v6 `end_user_id` on `files`, `upload_tickets` and `quarantine` plus `files.mime`, v7 folds the search form
 of names with non-ASCII characters again on the first start, v8 `outbox.event_id`), applied in order on start. Object storage on disk:
 `<dataDir>/objects/<sha2>/<sha4>/<sha256>` (immutable originals), `<dataDir>/variants/<sha256>/
-<name>.webp` (derived), `<dataDir>/tmp/<uuid>` (in-flight uploads, written with `flags:'wx', mode
+<name>.<version>.webp` (derived), `<dataDir>/tmp/<uuid>` (in-flight uploads, written with `flags:'wx', mode
 0600`, moved into place with `rename`), `<dataDir>/trash/<token>.object` / `<token>.variants`
 (Stage 8.2: purge's quarantine — an object/variant-directory pair a stale purge has fenced off from
 the canonical path but not yet permanently removed; never referenced by anything live).

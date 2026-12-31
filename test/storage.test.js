@@ -68,13 +68,13 @@ test('LocalStorage writeTemp receives, hashes, limits and commits into a sharded
   await assert.rejects(storage.writeTemp(broken, { maxBytes: 10 }), (e) => e instanceof UploadError && e.code === 'STREAM_ERROR');
   assert.equal(readdirSync(join(dir, 's1', 'tmp')).length, 0, 'failed uploads leave nothing behind');
 
-  await storage.writeAtomic({ kind: 'variant', sha256: r.sha256, name: 'thumb' }, Buffer.from('v'));
-  assert.ok(await storage.exists({ kind: 'variant', sha256: r.sha256, name: 'thumb' }));
-  await assert.rejects(storage.open({ kind: 'variant', sha256: r.sha256, name: '../etc' }));
+  await storage.writeAtomic({ kind: 'variant', sha256: r.sha256, name: 'thumb', version: 'abcdef012345' }, Buffer.from('v'));
+  assert.ok(await storage.exists({ kind: 'variant', sha256: r.sha256, name: 'thumb', version: 'abcdef012345' }));
+  await assert.rejects(storage.open({ kind: 'variant', sha256: r.sha256, name: '../etc', version: 'abcdef012345' }));
   await assert.rejects(storage.open({ kind: 'object', sha256: 'nope' }));
   await storage.remove(key);
   assert.equal(await storage.exists(key), false);
-  assert.equal(await storage.stat({ kind: 'variant', sha256: r.sha256, name: 'thumb' }), null, 'variant dir removed with the object');
+  assert.equal(await storage.stat({ kind: 'variant', sha256: r.sha256, name: 'thumb', version: 'abcdef012345' }), null, 'variant dir removed with the object');
 });
 
 test('LocalStorage: concurrent same-SHA commit leaves zero files behind in tmp/ once both sides discard (Stage 8.1)', async () => {
