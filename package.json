@@ -1,6 +1,6 @@
 {
   "name": "@atc-web/atc-media",
-  "version": "1.49.1",
+  "version": "1.50.0",
   "private": true,
   "description": "Media service: authenticated uploads, content-addressed storage, image normalisation and variants, signed URLs and range-capable delivery over HTTP",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "typecheck": "tsc -p jsconfig.json"
   },
   "dependencies": {
-    "@atc-web/atc-service-core": "github:alitalipcalikoglu/atc-service-core#513a71da5869424033248a1a9ce6c5496bade274",
+    "@atc-web/atc-service-core": "github:alitalipcalikoglu/atc-service-core#v1.50.0",
     "@fastify/rate-limit": "11.3.1",
     "fastify": "5.12.10",
     "sharp": "0.35.6"
