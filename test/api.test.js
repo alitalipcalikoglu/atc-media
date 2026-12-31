@@ -4,7 +4,7 @@ import { after, before, test } from 'node:test';
 import sharp from 'sharp';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { MediaApi } from '../src/http/media-api.js';
-import { API_KEY, OTHER_KEY, silentLog, testImage, testMediaService } from './helpers.js';
+import { API_KEY, OTHER_KEY, silentLog, streamOf, testImage, testMediaService } from './helpers.js';
 
 const RUNTIME_VERSION = readServiceVersion(import.meta.url);
 const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -251,4 +251,19 @@ test('contract: the role check runs before validation (403 beats 400); read keys
     await api.close();
     await roles.cleanup();
   }
+});
+
+test('a READ_ALL_KEYS key reads every key\'s files and changes none', async () => {
+  const [owner, reader, plain] = ['o', 'r', 'p'].map((c) => c.repeat(40));
+  const w = await testMediaService({ MEDIA_API_KEYS: `owner:${owner},reader:${reader}:read,plain:${plain}:read`, READ_ALL_KEYS: 'reader' });
+  const inst = await new MediaApi({ config: w.config, service: w.service, db: w.db, files: w.files, tickets: w.tickets, logger: silentLog, version: '0.0.0' }).build();
+  try {
+    const as = (/** @type {string} */ key, /** @type {any} */ method, /** @type {string} */ url, /** @type {any} */ payload = undefined) => inst.inject({ method, url, headers: { authorization: `Bearer ${key}` }, ...(payload ? { payload } : {}) });
+    const f = await w.service.upload(streamOf('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF'), { apiKeyId: 'owner', visibility: 'private' });
+    assert.deepEqual((await as(reader, 'GET', '/v1/files')).json().items.map((/** @type {any} */ x) => x.id), [f.id]);
+    assert.equal((await as(reader, 'GET', `/v1/files/${f.id}`)).statusCode, 200);
+    assert.deepEqual([(await as(plain, 'GET', '/v1/files')).json().items, (await as(plain, 'GET', `/v1/files/${f.id}`)).statusCode], [[], 404], 'a read key that is not listed sees its own files only');
+    const refused = [as(reader, 'PATCH', `/v1/files/${f.id}`, { visibility: 'public' }), as(reader, 'DELETE', `/v1/files/${f.id}`), as(reader, 'DELETE', `/v1/files/${f.id}?permanent=true`), as(reader, 'POST', `/v1/files/${f.id}/restore`), as(reader, 'GET', '/v1/quarantine')];
+    assert.deepEqual((await Promise.all(refused)).map((r) => r.statusCode), [403, 403, 403, 403, 403]);
+  } finally { await inst.close(); w.cleanup(); }
 });

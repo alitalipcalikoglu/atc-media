@@ -74,3 +74,13 @@ test('Config: TRUSTED_PROXIES lists the proxies whose headers count, a leftover 
   assert.deepEqual(load({ TRUSTED_PROXIES: '127.0.0.1, 10.0.0.0/24' }).trustedProxies, ['127.0.0.1', '10.0.0.0/24']);
   for (const [name, value] of [['TRUST_PROXY', 'true'], ['TRUST_PROXY', 'false'], ['TRUST_PROXY_HOPS', '1'], ['TRUST_PROXY_HOPS', '0'], ['TRUSTED_PROXIES', 'atc-gateway'], ['TRUSTED_PROXIES', '0.0.0.0/0']]) assert.throws(() => load({ [name]: value }), ConfigError);
 });
+
+test('config: a read key is never made an admin by a list; READ_ALL_KEYS takes read keys only', () => {
+  const keys = { MEDIA_API_KEYS: `a:${'a'.repeat(40)}:read,b:${'b'.repeat(40)}` };
+  assert.throws(() => testConfig({ ...keys, ADMIN_KEYS: 'a' }), /whose role in MEDIA_API_KEYS is read; list it in READ_ALL_KEYS/);
+  assert.throws(() => testConfig({ ...keys, READ_ALL_KEYS: 'b' }), /is for keys with the read role/);
+  assert.throws(() => testConfig({ ...keys, READ_ALL_KEYS: 'ghost' }), /unknown key "ghost"/);
+  assert.throws(() => testConfig({ MEDIA_API_KEYS: `a:${'a'.repeat(40)}:read:enduser`, DEFAULT_QUOTA_BYTES: '1000', READ_ALL_KEYS: 'a' }), /must not be listed in READ_ALL_KEYS/);
+  const c = testConfig({ ...keys, READ_ALL_KEYS: 'a' });
+  assert.deepEqual([c.apiKeys.map((k) => [k.id, k.role, k.allOwners]), c.adminKeys], [[['a', 'read', true], ['b', 'readwrite', false]], []]);
+});

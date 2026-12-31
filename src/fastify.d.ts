@@ -1,10 +1,11 @@
-// Type-only augmentation for the `apiKeyId`/`apiKeyRole`/`endUserId` request decorators set in api-key-auth.js. No runtime code.
+// Type-only augmentation for the `apiKeyId`/`apiKeyRole`/`allOwners`/`endUserId` request decorators set in api-key-auth.js. No runtime code.
 import 'fastify';
 
 declare module 'fastify' {
   interface FastifyRequest {
     apiKeyId: string;
     apiKeyRole: 'read' | 'write' | 'readwrite' | 'admin';
+    allOwners: boolean;
     /** The user a key with the `enduser` flag acts for; null for every other key. */
     endUserId: string | null;
   }

@@ -124,6 +124,7 @@ export class MediaApi {
     registerRequestContext(app, { trustedProxies: config.trustedProxies });
     app.decorateRequest('apiKeyId', '');
     app.decorateRequest('apiKeyRole', /** @type {any} */ (''));
+    app.decorateRequest('allOwners', false);
     app.decorateRequest('endUserId', null);
     app.setErrorHandler(createErrorHandler(MediaError, {
       extra: (err, _request, reply) => {
@@ -286,11 +287,12 @@ export class MediaApi {
 
   /**
    * The owner filter for a request: `admin` keys (by role, or listed in ADMIN_KEYS) see and manage every
-   * owner's files, everybody else only their own.
+   * owner's files, `read` keys listed in READ_ALL_KEYS see them (the route's role guard keeps them from
+   * changing any), everybody else only their own.
    * @param {FastifyRequest} request @returns {OwnerRef|undefined}
    */
   #scope(request) {
-    return request.apiKeyRole === 'admin' ? undefined : MediaApi.#owner(request);
+    return request.allOwners ? undefined : MediaApi.#owner(request);
   }
 
   /**

@@ -148,16 +148,23 @@ export class Config {
 
     const parsedKeys = Config.#parseApiKeys(r.required('MEDIA_API_KEYS'));
     const keyIds = parsedKeys.map((k) => k.id);
-    // ADMIN_KEYS predates the role field and keeps working: an id listed there gets the `admin` role.
     const listedAdmins = r.list('ADMIN_KEYS', '');
     for (const id of listedAdmins) if (!keyIds.includes(id)) throw new ConfigError(`ADMIN_KEYS names unknown key "${id}"`);
-    const apiKeys = parsedKeys.map((k) => (listedAdmins.includes(k.id) ? { ...k, role: /** @type {const} */ ('admin') } : k));
+    const readAll = r.list('READ_ALL_KEYS', '');
+    for (const id of readAll) if (!keyIds.includes(id)) throw new ConfigError(`READ_ALL_KEYS names unknown key "${id}"`);
+    for (const k of parsedKeys) {
+      // `read` on the entry is a promise that the key changes nothing; a list may not take it back.
+      if (k.role === 'read' && listedAdmins.includes(k.id)) throw new ConfigError(`ADMIN_KEYS lists "${k.id}", whose role in MEDIA_API_KEYS is read; list it in READ_ALL_KEYS to let it read every key's files, or give it the admin role`);
+      if (k.role !== 'read' && readAll.includes(k.id)) throw new ConfigError(`READ_ALL_KEYS lists "${k.id}", whose role in MEDIA_API_KEYS is ${k.role}; it is for keys with the read role`);
+    }
+    const apiKeys = parsedKeys.map((k) => ({ ...k, ...(listedAdmins.includes(k.id) ? { role: /** @type {const} */ ('admin') } : {}), allOwners: readAll.includes(k.id) }));
     const adminKeys = apiKeys.filter((k) => k.role === 'admin').map((k) => k.id);
     const keyQuotaBytes = Config.#parseKeyLimits(r.optional('KEY_QUOTA_BYTES'), keyIds, 'KEY_QUOTA_BYTES');
     const defaultQuotaBytes = r.integer('DEFAULT_QUOTA_BYTES', 0, { min: 0 });
     for (const k of apiKeys.filter(ApiKeyAuth.actsForEndUsers)) {
-      // An admin key sees every file; end users behind it would too.
+      // Such a key sees every file; end users behind it would too.
       if (k.role === 'admin') throw new ConfigError(`MEDIA_API_KEYS key "${k.id}" acts for end users (${ApiKeyAuth.END_USER_FLAG}) and must not have the admin role or be listed in ADMIN_KEYS`);
+      if (k.allOwners) throw new ConfigError(`MEDIA_API_KEYS key "${k.id}" acts for end users (${ApiKeyAuth.END_USER_FLAG}) and must not be listed in READ_ALL_KEYS`);
       // End users are not trusted callers: without a limit one of them can fill the disk for all.
       if (!keyQuotaBytes[k.id] && !defaultQuotaBytes) throw new ConfigError(`MEDIA_API_KEYS key "${k.id}" acts for end users (${ApiKeyAuth.END_USER_FLAG}) and needs a storage quota per user: set KEY_QUOTA_BYTES=${k.id}:<bytes> or DEFAULT_QUOTA_BYTES`);
     }

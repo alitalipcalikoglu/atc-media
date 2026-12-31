@@ -5,6 +5,7 @@
  * @property {string} id
  * @property {string} secret
  * @property {'read'|'write'|'readwrite'|'admin'} role  The platform scheme; `readwrite` when the entry names none, `admin` for ids in `ADMIN_KEYS`.
+ * @property {boolean} [allOwners]  A `read` key listed in `READ_ALL_KEYS`: it reads every key's files.
  * @property {string[]|null} [scopes]  Flags of the entry's 4th field; `enduser` marks a key that acts for end users.
  */
 

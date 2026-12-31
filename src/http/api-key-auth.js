@@ -32,6 +32,7 @@ export class ApiKeyAuth {
     const endUserId = ApiKeyAuth.#endUser(request, key);
     request.apiKeyId = key.id;
     request.apiKeyRole = key.role;
+    request.allOwners = key.role === 'admin' || key.allOwners === true;
     request.endUserId = endUserId;
   }
 
